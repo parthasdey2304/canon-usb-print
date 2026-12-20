@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Any USB Printer Class device (0x07) -->
+    <usb-device class="7" />
+    <!-- Canon Inc. vendor ID (0x04A9 = 1193), covers iR3225 / iR3235 and other Canon imageRUNNER units -->
+    <usb-device vendor-id="1193" />
+</resources>
