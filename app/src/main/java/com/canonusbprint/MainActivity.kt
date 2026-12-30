@@ -50,6 +50,9 @@ import com.canonusbprint.data.resolveDuplexPlan
 import com.canonusbprint.pdl.PageRangeParser
 import com.canonusbprint.pdl.PclRasterEncoder
 import com.canonusbprint.ui.FlipSheetView
+import com.canonusbprint.update.AppUpdater
+import com.canonusbprint.update.UpdateCheckResult
+import com.canonusbprint.update.UpdateVersionHelper
 import com.canonusbprint.usb.UsbPrinterManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -98,6 +101,12 @@ class MainActivity : Activity() {
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private lateinit var usbManager: UsbPrinterManager
     private lateinit var converter: OfficeToPdfConverter
+    private lateinit var updater: AppUpdater
+    private var availableRelease: UpdateVersionHelper.ReleaseInfo? = null
+    private var lastUpdateStatusText: String = "Tap Check Updates to query GitHub Releases."
+    private var isCheckingUpdate = false
+    private var isDownloadingUpdate = false
+    private var updateJob: Job? = null
 
     private var document: LoadedDocument? = null
     private var settings = PrintJobSettings()
@@ -137,6 +146,7 @@ class MainActivity : Activity() {
 
     // Dynamic UI references
     private lateinit var usbCard: LinearLayout
+    private lateinit var settingsHeaderBtn: Button
     private lateinit var usbStatusDot: TextView
     private lateinit var usbTitleView: TextView
     private lateinit var usbDetailView: TextView
@@ -185,10 +195,24 @@ class MainActivity : Activity() {
 
         usbManager = UsbPrinterManager(applicationContext)
         converter = OfficeToPdfConverter(applicationContext)
+        updater = AppUpdater(applicationContext)
 
         setContentView(buildRootView())
         usbManager.register()
         handleIncomingIntent(intent)
+
+        // Automatically remove leftover update APKs & stale temp files on launch (especially post-update!)
+        uiScope.launch {
+            val report = updater.cleanupAfterLaunch()
+            if (report.wasPostUpdateCleanup) {
+                val freed = if (report.deletedBytes > 0L) " (${UpdateVersionHelper.formatBytes(report.deletedBytes)} freed)" else ""
+                showBanner(
+                    "Updated from ${report.updatedFromVersionName} to v${BuildConfig.VERSION_NAME}! Temporary update APK cleaned from cache$freed.",
+                    isError = false,
+                )
+            }
+            checkForUpdatesQuietly()
+        }
 
         uiScope.launch {
             usbManager.printerInfo.collectLatest { info ->
@@ -232,6 +256,7 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         previewAnimJob?.cancel()
+        updateJob?.cancel()
         activeJob?.cancel()
         thumbJob?.cancel()
         recycleThumbCache()
@@ -338,7 +363,7 @@ class MainActivity : Activity() {
             }
             titleRow.addView(makeText("CANON USB PRINT", 16f, NEO_WHITE, bold = true))
             titleRow.addView(
-                makeText(" v2.1 ", 10f, NEO_BLACK, bold = true, mono = true).apply {
+                makeText(" v${BuildConfig.VERSION_NAME} ", 10f, NEO_BLACK, bold = true, mono = true).apply {
                     background = flatBox(NEO_YELLOW, NEO_BLACK, 1)
                     setPadding(dp(4), dp(1), dp(4), dp(1))
                     layoutParams = LinearLayout.LayoutParams(
@@ -349,7 +374,7 @@ class MainActivity : Activity() {
             )
             titleCol.addView(titleRow)
             titleCol.addView(
-                makeText("Standalone OTG • Share Ready • API 19 → 36", 10.2f, NEO_MUTED, mono = true)
+                makeText("Standalone OTG • Share • Auto-Update", 10.2f, NEO_MUTED, mono = true)
             )
             addView(titleCol)
 
@@ -363,16 +388,15 @@ class MainActivity : Activity() {
                     ).apply { rightMargin = dp(6) }
                 }
             )
-            addView(
-                makeButton("SET", NEO_SURFACE_ALT, NEO_WHITE, NEO_BORDER) { showSettingsDialog() }.apply {
-                    setPadding(dp(10), dp(6), dp(10), dp(6))
-                    textSize = 11f
-                    layoutParams = LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.WRAP_CONTENT,
-                        dp(36),
-                    )
-                }
-            )
+            settingsHeaderBtn = makeButton("SET", NEO_SURFACE_ALT, NEO_WHITE, NEO_BORDER) { showSettingsDialog() }.apply {
+                setPadding(dp(10), dp(6), dp(10), dp(6))
+                textSize = 11f
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    dp(36),
+                )
+            }
+            addView(settingsHeaderBtn)
         }
     }
 
@@ -1801,12 +1825,49 @@ class MainActivity : Activity() {
         populate()
 
         diagnosticsDialog = AlertDialog.Builder(this)
-            .setTitle("USB Diagnostics (Standalone v2.1.0)")
+            .setTitle("USB Diagnostics (Standalone v${BuildConfig.VERSION_NAME})")
             .setView(scroll)
             .setPositiveButton("Close", null)
             .setNeutralButton("Clear Log") { _, _ -> usbManager.clearLogs() }
             .setOnDismissListener { diagnosticsRefreshFn = null }
             .show()
+    }
+
+    private fun checkForUpdatesQuietly() {
+        uiScope.launch {
+            when (val res = updater.checkForUpdates()) {
+                is UpdateCheckResult.UpdateAvailable -> {
+                    availableRelease = res.release
+                    lastUpdateStatusText = "Update ${res.release.tagName} available!"
+                    refreshSettingsUpdateBadge()
+                    if (bannerMessage.isNullOrBlank()) {
+                        showBanner(
+                            "New version ${res.release.tagName} is available on GitHub Releases. Tap SET to download & install.",
+                            isError = false,
+                        )
+                    }
+                }
+                is UpdateCheckResult.UpToDate -> {
+                    lastUpdateStatusText = "Up to date (latest: ${res.latestTag})."
+                }
+                else -> {
+                    // Stay quiet on background check if offline or repo is private without a saved token
+                }
+            }
+        }
+    }
+
+    private fun refreshSettingsUpdateBadge() {
+        if (!::settingsHeaderBtn.isInitialized) return
+        if (availableRelease != null) {
+            settingsHeaderBtn.text = "SET •"
+            settingsHeaderBtn.background = flatBox(NEO_YELLOW, NEO_BLACK, 2)
+            settingsHeaderBtn.setTextColor(NEO_BLACK)
+        } else {
+            settingsHeaderBtn.text = "SET"
+            settingsHeaderBtn.background = flatBox(NEO_SURFACE_ALT, NEO_BORDER, 2)
+            settingsHeaderBtn.setTextColor(NEO_WHITE)
+        }
     }
 
     private fun showSettingsDialog() {
@@ -1815,6 +1876,221 @@ class MainActivity : Activity() {
             setBackgroundColor(NEO_BG)
             setPadding(dp(14), dp(12), dp(14), dp(12))
         }
+
+        // ── APP UPDATE & CACHE SECTION (GitHub Releases) ──
+        val updateCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = flatBox(NEO_SURFACE, NEO_CYAN, 2)
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = dp(8) }
+        }
+        updateCard.addView(
+            makeText("APP UPDATE (GITHUB RELEASES)", 10.5f, NEO_CYAN, bold = true, mono = true)
+        )
+        val cacheSizeText = makeText(
+            "Current: v${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE}) • Cache: ${UpdateVersionHelper.formatBytes(updater.measureCacheBytes())}",
+            10f,
+            NEO_MUTED,
+            mono = true,
+        ).apply { setPadding(0, dp(3), 0, dp(3)) }
+        updateCard.addView(cacheSizeText)
+
+        val updateStatusView = makeText(lastUpdateStatusText, 10.5f, NEO_WHITE).apply {
+            setPadding(0, dp(2), 0, dp(6))
+        }
+        updateCard.addView(updateStatusView)
+
+        val updateProg = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            progress = 0
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(8),
+            ).apply { bottomMargin = dp(6) }
+        }
+        updateCard.addView(updateProg)
+
+        val updateBtnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val checkBtn = makeButton("CHECK UPDATES", NEO_SURFACE_ALT, NEO_CYAN, NEO_CYAN) {}
+        val installBtn = makeButton(
+            availableRelease?.let { "INSTALL ${it.tagName}" } ?: "INSTALL",
+            NEO_GREEN,
+            NEO_BLACK,
+            NEO_BLACK,
+        ) {}.apply {
+            visibility = if (availableRelease != null) View.VISIBLE else View.GONE
+        }
+        val clearCacheBtn = makeButton("CLEAR CACHE", NEO_SURFACE_ALT, NEO_WHITE, NEO_BORDER) {}
+
+        checkBtn.layoutParams = weightBtnParams(rightMarginDp = 4)
+        checkBtn.textSize = 10f
+        installBtn.layoutParams = weightBtnParams(rightMarginDp = 4)
+        installBtn.textSize = 10f
+        clearCacheBtn.layoutParams = weightBtnParams(rightMarginDp = 0)
+        clearCacheBtn.textSize = 10f
+
+        fun refreshCacheLabel() {
+            cacheSizeText.text =
+                "Current: v${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE}) • Cache: ${UpdateVersionHelper.formatBytes(updater.measureCacheBytes())}"
+        }
+
+        checkBtn.setOnClickListener {
+            if (isCheckingUpdate || isDownloadingUpdate) return@setOnClickListener
+            isCheckingUpdate = true
+            checkBtn.isEnabled = false
+            updateStatusView.setTextColor(NEO_MUTED)
+            updateStatusView.text = "Checking GitHub Releases..."
+            uiScope.launch {
+                val res = updater.checkForUpdates()
+                isCheckingUpdate = false
+                checkBtn.isEnabled = true
+                when (res) {
+                    is UpdateCheckResult.UpdateAvailable -> {
+                        availableRelease = res.release
+                        lastUpdateStatusText = "New release ${res.release.tagName} ready to install!"
+                        updateStatusView.setTextColor(NEO_GREEN)
+                        updateStatusView.text = buildString {
+                            append("★ Update available: ${res.release.tagName}")
+                            res.release.apkAsset?.let {
+                                append(" (${UpdateVersionHelper.formatBytes(it.sizeBytes)})")
+                            }
+                            append("\nAPK downloads to cache & auto-deletes after updating.")
+                        }
+                        installBtn.text = "INSTALL ${res.release.tagName}"
+                        installBtn.visibility = View.VISIBLE
+                        refreshSettingsUpdateBadge()
+                    }
+                    is UpdateCheckResult.UpToDate -> {
+                        availableRelease = null
+                        lastUpdateStatusText = "✓ Up to date (latest: ${res.latestTag})."
+                        updateStatusView.setTextColor(NEO_GREEN)
+                        updateStatusView.text = lastUpdateStatusText
+                        installBtn.visibility = View.GONE
+                        refreshSettingsUpdateBadge()
+                    }
+                    is UpdateCheckResult.AuthRequired -> {
+                        lastUpdateStatusText = res.message
+                        updateStatusView.setTextColor(NEO_YELLOW)
+                        updateStatusView.text = res.message
+                    }
+                    is UpdateCheckResult.Error -> {
+                        lastUpdateStatusText = res.message
+                        updateStatusView.setTextColor(NEO_RED)
+                        updateStatusView.text = res.message
+                    }
+                }
+                refreshCacheLabel()
+            }
+        }
+
+        installBtn.setOnClickListener {
+            val rel = availableRelease ?: return@setOnClickListener
+            if (isDownloadingUpdate) return@setOnClickListener
+            if (!updater.canInstallPackages()) {
+                updateStatusView.setTextColor(NEO_YELLOW)
+                updateStatusView.text = "Allow 'Install unknown apps' for Canon USB Print, then tap INSTALL again."
+                updater.buildUnknownSourcesIntent()?.let { runCatching { startActivity(it) } }
+                return@setOnClickListener
+            }
+            isDownloadingUpdate = true
+            installBtn.isEnabled = false
+            checkBtn.isEnabled = false
+            updateProg.visibility = View.VISIBLE
+            updateProg.progress = 0
+            updateStatusView.setTextColor(NEO_CYAN)
+            updateStatusView.text = "Downloading ${rel.tagName} into cache..."
+
+            updateJob = uiScope.launch {
+                val dl = updater.downloadUpdateApk(rel) { got, total ->
+                    uiScope.launch {
+                        val pct = if (total > 0L) ((got * 100L) / total).toInt().coerceIn(0, 100) else 0
+                        updateProg.progress = pct
+                        updateStatusView.text =
+                            "Downloading ${rel.tagName}: ${UpdateVersionHelper.formatBytes(got)}" +
+                                (if (total > 0L) " / ${UpdateVersionHelper.formatBytes(total)} ($pct%)" else "")
+                    }
+                }
+                isDownloadingUpdate = false
+                installBtn.isEnabled = true
+                checkBtn.isEnabled = true
+                refreshCacheLabel()
+                dl.onSuccess { apkFile ->
+                    updateProg.progress = 100
+                    updateStatusView.setTextColor(NEO_GREEN)
+                    updateStatusView.text =
+                        "Verified! Opening installer… APK auto-deletes from cache on next launch."
+                    try {
+                        startActivity(updater.buildInstallIntent(apkFile))
+                    } catch (e: Exception) {
+                        updateStatusView.setTextColor(NEO_RED)
+                        updateStatusView.text = "Could not launch installer: ${e.message}"
+                    }
+                }.onFailure { err ->
+                    updateProg.visibility = View.GONE
+                    updateStatusView.setTextColor(NEO_RED)
+                    updateStatusView.text = err.message ?: "Update download failed."
+                }
+            }
+        }
+
+        clearCacheBtn.setOnClickListener {
+            uiScope.launch {
+                val freed = updater.clearAllCache()
+                refreshCacheLabel()
+                Toast.makeText(
+                    this@MainActivity,
+                    "Cleared ${UpdateVersionHelper.formatBytes(freed)} from cache.",
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }
+        }
+
+        updateBtnRow.addView(checkBtn)
+        updateBtnRow.addView(installBtn)
+        updateBtnRow.addView(clearCacheBtn)
+        updateCard.addView(updateBtnRow)
+
+        // Optional read-only token for private GitHub repository checks
+        updateCard.addView(
+            makeText("Private Repo Token (optional — never uploaded anywhere except api.github.com)", 9.5f, NEO_MUTED)
+                .apply { setPadding(0, dp(8), 0, dp(3)) }
+        )
+        val tokenRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val tokenInput = EditText(this).apply {
+            hint = "github_pat_... (read-only)"
+            setHintTextColor(NEO_MUTED)
+            setTextColor(NEO_WHITE)
+            setText(updater.getSavedToken())
+            textSize = 11f
+            typeface = Typeface.MONOSPACE
+            isSingleLine = true
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            background = flatBox(NEO_BG, NEO_BORDER, 1)
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+            layoutParams = LinearLayout.LayoutParams(0, dp(34), 1f).apply { rightMargin = dp(4) }
+        }
+        val saveTokenBtn = makeButton("SAVE", NEO_SURFACE_ALT, NEO_YELLOW, NEO_YELLOW) {
+            val valStr = tokenInput.text.toString().trim()
+            if (valStr.isEmpty()) updater.clearToken() else updater.saveToken(valStr)
+            Toast.makeText(
+                this@MainActivity,
+                if (valStr.isEmpty()) "Token cleared." else "Token saved locally.",
+                Toast.LENGTH_SHORT,
+            ).show()
+        }.apply {
+            textSize = 10f
+            setPadding(dp(8), dp(2), dp(8), dp(2))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34))
+        }
+        tokenRow.addView(tokenInput)
+        tokenRow.addView(saveTokenBtn)
+        updateCard.addView(tokenRow)
+
+        root.addView(updateCard)
 
         root.addView(sectionLabel("Output Language (PDL)"))
         val langRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }

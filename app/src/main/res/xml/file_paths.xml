@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- Exposes only the temporary in-app update directory inside cacheDir -->
+    <cache-path
+        name="updates"
+        path="updates/" />
+</paths>

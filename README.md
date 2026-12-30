@@ -1,8 +1,15 @@
-# Canon USB Print (iR3225 / iR3235) — Standalone v2.1.0
+# Canon USB Print (iR3225 / iR3235) — Standalone v2.2.0
 
 Lightweight, offline-first **Android app (Kotlin + Pure Android Views, `minSdk 19` Android 4.4 KitKat → `targetSdk 35` Android 15/16)** for printing **PDF, Word (`.doc`/`.docx`), and PowerPoint (`.ppt`/`.pptx`)** directly to a **Canon imageRUNNER iR3225 / iR3235** (plus Xerox, HP, Brother, Epson, Ricoh, Kyocera, Konica Minolta, Sharp, Samsung, Lexmark) over **USB OTG** — **zero Canon Direct Connect app needed**, zero ads, zero cloud, rock-solid duplex orientation handling.
 
-## What's New in v2.1.0
+## What's New in v2.2.0
+- **In-App GitHub Releases Updater (`AppUpdater.kt`, top-right `SET` menu):**
+  - Checks `parthasdey2304/canon-usb-print` GitHub Releases automatically on launch (and on demand via **`CHECK UPDATES`**). Highlights **`SET •`** in yellow whenever a newer version is available.
+  - Downloads the latest `.apk` strictly into **`cacheDir/updates/update.apk`** with live progress (`MB / MB`, `%`), verifies ZIP magic bytes + **`SHA-256`** checksum from release notes, drops `Authorization` headers on cross-host CDN redirects, and launches Android's installer safely via **`FileProvider`** (`API 19 → API 36`, plus `canRequestPackageInstalls()` prompt on API 26+).
+  - **Automatic Post-Update Cache Cleanup:** On the first launch after updating (or for APKs > 24h old), **automatically deletes the downloaded `.apk`** and stale conversion temp files so the app stays ultra-lean. Includes a live **`Cache:`** readout and one-tap **`CLEAR CACHE`** button.
+  - **Private Repo Note:** Never hardcodes any token in the APK. Includes an optional local-only **`Private Repo Token`** field inside Settings so private-repo releases work securely (or works zero-config if the repo is made public).
+
+## Previous v2.1.0 Highlights
 - **Three-Option Sides Selector (`SINGLE` | `DOUBLE` | `CUSTOM`):**
   - **`CUSTOM` All-Pages Flip Studio:** Displays **all pages/sheets** below the controls with real rendered thumbnails (compact `RGB_565`). Toggle **`DUPLEX SHEETS`** vs **`SINGLE SHEETS`**, switch flip axis live between **`⇄ HORIZONTAL (Book Flip)`** and **`⇅ VERTICAL (Calendar Flip)`** (updating both the 3D flip axis AND PJL `LONGEDGE`/`SHORTEDGE` binding immediately!), swipe or tap any sheet to flip Front ↔ Back in 3D, and toggle **`↻ F 180°` / `↻ B 180°`** per individual page (applied visually AND inside PCL/PS output!).
 - **Animated Stack & Live Print Visualizer (`FlipSheetView.kt`):**
