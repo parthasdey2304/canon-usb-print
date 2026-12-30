@@ -122,6 +122,12 @@ class MainActivity : Activity() {
 
     // Bounded RGB_565 thumbnail cache keyed by 0-based PDF page index (safe for low-RAM KitKat phones)
     private val thumbCache = LinkedHashMap<Int, Bitmap>()
+    // Active razor-sharp ARGB_8888 thumbnails for the large main Flip Preview (max 2 bitmaps at a time)
+    private var activeHiResFrontIdx = -1
+    private var activeHiResFrontBmp: Bitmap? = null
+    private var activeHiResBackIdx = -1
+    private var activeHiResBackBmp: Bitmap? = null
+    private var hiResThumbJob: Job? = null
     private val customSheetViews = ArrayList<FlipSheetView>()
     private val customSheetPairs = ArrayList<SheetPreview>()
 
@@ -145,6 +151,7 @@ class MainActivity : Activity() {
     private var livePrintJobPageIndices: List<Int> = emptyList()
 
     // Dynamic UI references
+    private lateinit var headerUsbDot: TextView
     private lateinit var usbCard: LinearLayout
     private lateinit var settingsHeaderBtn: Button
     private lateinit var usbStatusDot: TextView
@@ -153,8 +160,12 @@ class MainActivity : Activity() {
     private lateinit var usbPortWarnView: TextView
     private lateinit var allowBtn: Button
     private lateinit var testPageBtn: Button
+    private lateinit var loadedFileBar: LinearLayout
+    private lateinit var loadedFileTitleView: TextView
+    private lateinit var loadedFileMetaView: TextView
     private lateinit var bannerCard: LinearLayout
     private lateinit var bannerTextView: TextView
+    private lateinit var fileCard: LinearLayout
     private lateinit var fileInfoView: TextView
     private lateinit var convertingBar: ProgressBar
     private lateinit var flipSheetPreview: FlipSheetView
@@ -259,6 +270,8 @@ class MainActivity : Activity() {
         updateJob?.cancel()
         activeJob?.cancel()
         thumbJob?.cancel()
+        hiResThumbJob?.cancel()
+        recycleHiResThumbs()
         recycleThumbCache()
         diagnosticsDialog?.dismiss()
         livePrintDialog?.dismiss()
@@ -335,6 +348,7 @@ class MainActivity : Activity() {
         }
 
         content.addView(buildUsbBannerCard(), cardMargins())
+        content.addView(buildLoadedFileBar(), cardMargins())
         content.addView(buildAlertBannerCard(), cardMargins())
         content.addView(buildFileCard(), cardMargins())
         content.addView(buildPreviewCard(), cardMargins())
@@ -377,6 +391,12 @@ class MainActivity : Activity() {
                 makeText("Standalone OTG • Share • Auto-Update", 10.2f, NEO_MUTED, mono = true)
             )
             addView(titleCol)
+
+            headerUsbDot = makeText("●", 13f, NEO_RED, bold = true).apply {
+                setPadding(dp(4), 0, dp(6), 0)
+                setOnClickListener { showDiagnosticsDialog() }
+            }
+            addView(headerUsbDot)
 
             addView(
                 makeButton("DIAG", NEO_SURFACE_ALT, NEO_CYAN, NEO_CYAN) { showDiagnosticsDialog() }.apply {
@@ -484,10 +504,61 @@ class MainActivity : Activity() {
         return bannerCard
     }
 
+    /** Compact yellowish bar shown at the top once a file is loaded (replaces the big Select File card). */
+    private fun buildLoadedFileBar(): View {
+        loadedFileBar = neoCard(NEO_SURFACE_ALT, NEO_YELLOW).apply {
+            visibility = View.GONE
+            setPadding(dp(10), dp(8), dp(14), dp(12))
+        }
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val textCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        loadedFileTitleView = makeText("", 12.5f, NEO_WHITE, bold = true).apply {
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.MIDDLE
+        }
+        loadedFileMetaView = makeText("", 10f, NEO_YELLOW, mono = true).apply {
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        textCol.addView(loadedFileTitleView)
+        textCol.addView(loadedFileMetaView)
+        row.addView(textCol)
+
+        row.addView(
+            makeButton("SELECT", NEO_YELLOW, NEO_BLACK, NEO_BLACK) {
+                launchFilePicker()
+            }.apply {
+                textSize = 10.5f
+                setPadding(dp(10), dp(4), dp(10), dp(4))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    dp(34),
+                ).apply { leftMargin = dp(8) }
+            }
+        )
+        row.addView(
+            makeButton("×", NEO_SURFACE, NEO_WHITE, NEO_BORDER) {
+                clearLoadedDocument()
+            }.apply {
+                textSize = 15f
+                setPadding(dp(8), dp(2), dp(8), dp(2))
+                layoutParams = LinearLayout.LayoutParams(dp(34), dp(34)).apply { leftMargin = dp(6) }
+            }
+        )
+        loadedFileBar.addView(row)
+        return loadedFileBar
+    }
+
     private fun buildFileCard(): View {
-        val card = neoCard(NEO_SURFACE, NEO_BORDER)
-        card.addView(makeText("1. DOCUMENT (OR SHARE FROM WHATSAPP / DRIVE)", 10.5f, NEO_YELLOW, bold = true, mono = true))
-        card.addView(
+        fileCard = neoCard(NEO_SURFACE, NEO_BORDER)
+        fileCard.addView(makeText("1. DOCUMENT (OR SHARE FROM WHATSAPP / DRIVE)", 10.5f, NEO_YELLOW, bold = true, mono = true))
+        fileCard.addView(
             makeButton("SELECT FILE (PDF / DOC / DOCX / PPT / PPTX)", NEO_YELLOW, NEO_BLACK, NEO_BLACK) {
                 launchFilePicker()
             }.apply {
@@ -505,12 +576,12 @@ class MainActivity : Activity() {
                 dp(8),
             ).apply { topMargin = dp(8) }
         }
-        card.addView(convertingBar)
+        fileCard.addView(convertingBar)
         fileInfoView = makeText("No file selected. Tap above or Share any PDF/Word/PPT to Canon USB Print.", 11.5f, NEO_MUTED, mono = true).apply {
             setPadding(0, dp(8), 0, 0)
         }
-        card.addView(fileInfoView)
-        return card
+        fileCard.addView(fileInfoView)
+        return fileCard
     }
 
     private fun buildPreviewCard(): View {
@@ -525,11 +596,7 @@ class MainActivity : Activity() {
             }
         )
         prevPairBtn = makeButton("◀", NEO_SURFACE_ALT, NEO_WHITE, NEO_BORDER) {
-            stopPreviewAnimation()
-            if (previewSheetIndex > 0) {
-                previewSheetIndex--
-                renderPreview()
-            }
+            navigatePreviewSheet(forward = false)
         }.apply {
             setPadding(dp(8), dp(2), dp(8), dp(2))
             layoutParams = LinearLayout.LayoutParams(dp(36), dp(30)).apply { rightMargin = dp(4) }
@@ -538,12 +605,7 @@ class MainActivity : Activity() {
             setPadding(dp(4), 0, dp(4), 0)
         }
         nextPairBtn = makeButton("▶", NEO_SURFACE_ALT, NEO_WHITE, NEO_BORDER) {
-            stopPreviewAnimation()
-            val sheets = currentSheetList()
-            if (previewSheetIndex < sheets.size - 1) {
-                previewSheetIndex++
-                renderPreview()
-            }
+            navigatePreviewSheet(forward = true)
         }.apply {
             setPadding(dp(8), dp(2), dp(8), dp(2))
             layoutParams = LinearLayout.LayoutParams(dp(36), dp(30)).apply { leftMargin = dp(4) }
@@ -554,7 +616,10 @@ class MainActivity : Activity() {
         card.addView(hdr)
 
         flipSheetPreview = FlipSheetView(this).apply {
-            customDesiredHeightDp = 192f
+            customDesiredHeightDp = 380f
+            enableSheetSwipe = true
+            onNextSheetListener = { navigatePreviewSheet(forward = true) }
+            onPrevSheetListener = { navigatePreviewSheet(forward = false) }
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -892,11 +957,28 @@ class MainActivity : Activity() {
     }
 
     private fun renderUsbBanner(info: UsbPrinterInfo) {
-        val (dotColor, borderColor) = when (info.status) {
-            UsbConnectionStatus.CONNECTED -> NEO_GREEN to NEO_GREEN
-            UsbConnectionStatus.PERMISSION_REQUIRED -> NEO_YELLOW to NEO_YELLOW
-            UsbConnectionStatus.ERROR -> NEO_RED to NEO_RED
-            UsbConnectionStatus.DISCONNECTED -> NEO_RED to NEO_BORDER
+        val dotColor = when (info.status) {
+            UsbConnectionStatus.CONNECTED -> NEO_GREEN
+            UsbConnectionStatus.PERMISSION_REQUIRED -> NEO_YELLOW
+            UsbConnectionStatus.ERROR -> NEO_RED
+            UsbConnectionStatus.DISCONNECTED -> NEO_RED
+        }
+        if (::headerUsbDot.isInitialized) {
+            headerUsbDot.setTextColor(dotColor)
+        }
+
+        // Hide the entire Disconnected / OTG-check card when unplugged to keep the workspace clean!
+        if (info.status == UsbConnectionStatus.DISCONNECTED) {
+            usbCard.visibility = View.GONE
+            testPageBtn.isEnabled = false
+            return
+        }
+
+        usbCard.visibility = View.VISIBLE
+        val borderColor = when (info.status) {
+            UsbConnectionStatus.CONNECTED -> NEO_GREEN
+            UsbConnectionStatus.PERMISSION_REQUIRED -> NEO_YELLOW
+            else -> NEO_RED
         }
         usbCard.background = neoCardDrawable(NEO_SURFACE, borderColor)
         usbStatusDot.setTextColor(dotColor)
@@ -905,9 +987,6 @@ class MainActivity : Activity() {
             append(info.detail)
             if (info.ieee1284?.commandSet != null) {
                 append("\nCMD: ").append(info.ieee1284.commandSet)
-            }
-            if (info.status == UsbConnectionStatus.DISCONNECTED && info.allDeviceCount > 0) {
-                append("\nTip: Tap DIAG to inspect or manually pick USB device.")
             }
         }
 
@@ -937,15 +1016,79 @@ class MainActivity : Activity() {
     }
 
     private fun renderFileCard() {
-        convertingBar.visibility = if (isConverting) View.VISIBLE else View.GONE
         val doc = document
-        fileInfoView.text = if (doc == null) {
-            "No file selected. Tap above or Share any PDF/Word/PPT to Canon USB Print."
+        if (doc == null || isConverting) {
+            // Show Select File card only when no file is loaded (or while converting)
+            fileCard.visibility = View.VISIBLE
+            loadedFileBar.visibility = View.GONE
+            convertingBar.visibility = if (isConverting) View.VISIBLE else View.GONE
+            if (!isConverting) {
+                fileInfoView.text = "No file selected. Tap above or Share any PDF/Word/PPT to Canon USB Print."
+            }
         } else {
+            // Collapse the big Select File card completely & show compact yellowish top bar w/ SELECT + X
+            fileCard.visibility = View.GONE
+            loadedFileBar.visibility = View.VISIBLE
             val orientTag = if (doc.firstPageWidth > doc.firstPageHeight) "Landscape" else "Portrait"
-            "${doc.displayName} • ${doc.sourceExtension.uppercase(Locale.US)} • " +
-                "${doc.pageCount} page(s) • $orientTag (${doc.firstPageWidth}×${doc.firstPageHeight} pt)"
+            loadedFileTitleView.text = doc.displayName
+            loadedFileMetaView.text = "${doc.sourceExtension.uppercase(Locale.US)} • ${doc.pageCount} page(s) • $orientTag"
         }
+    }
+
+    private fun clearLoadedDocument() {
+        stopPreviewAnimation()
+        thumbJob?.cancel()
+        hiResThumbJob?.cancel()
+        recycleHiResThumbs()
+        recycleThumbCache()
+        document = null
+        previewSheetIndex = 0
+        showAllCustomSheets = false
+        settings = settings.copy(customRotatedPages180 = emptySet())
+        bannerMessage = null
+        renderAll()
+    }
+
+    private fun navigatePreviewSheet(forward: Boolean) {
+        stopPreviewAnimation()
+        val sheets = currentSheetList()
+        if (sheets.isEmpty()) return
+        val nextIdx = if (forward) previewSheetIndex + 1 else previewSheetIndex - 1
+        if (nextIdx !in sheets.indices) return
+        previewSheetIndex = nextIdx
+        val targetSheet = sheets[nextIdx]
+        val plan = currentPlan()
+        val frontRot = settings.shouldRotatePage180(targetSheet.frontPageIndex, targetSheet.frontPageIndex, plan)
+        val backRot = targetSheet.backPageIndex?.let { settings.shouldRotatePage180(it, it, plan) } ?: false
+
+        flipSheetPreview.animateSheetOutAndSwap(
+            swapContent = {
+                val fBmp = if (activeHiResFrontIdx == targetSheet.frontPageIndex) activeHiResFrontBmp else thumbCache[targetSheet.frontPageIndex]
+                val bBmp = targetSheet.backPageIndex?.let { bi ->
+                    if (activeHiResBackIdx == bi) activeHiResBackBmp else thumbCache[bi]
+                }
+                flipSheetPreview.bind(
+                    frontLabel = if (targetSheet.isDuplex) "FRONT • P${targetSheet.frontPageIndex + 1}" else "PAGE ${targetSheet.frontPageIndex + 1}",
+                    backLabel = targetSheet.backPageIndex?.let { "BACK • P${it + 1}" } ?: "BLANK",
+                    frontThumb = fBmp,
+                    backThumb = bBmp,
+                    hasBackPage = targetSheet.backPageIndex != null,
+                    isDuplexSheet = targetSheet.isDuplex,
+                    orientation = plan.orientation,
+                    flipDirection = plan.flipDirection,
+                    frontRotate180 = frontRot,
+                    backRotate180 = backRot,
+                    showBack = false,
+                    canGoPrev = nextIdx > 0,
+                    canGoNext = nextIdx < sheets.size - 1,
+                )
+                pairLabelView.text = "Sheet ${targetSheet.sheetNumber}/${sheets.size}"
+                prevPairBtn.isEnabled = nextIdx > 0
+                nextPairBtn.isEnabled = nextIdx < sheets.size - 1
+                loadActiveHighResThumbs(targetSheet)
+            },
+            forward = forward,
+        )
     }
 
     private fun renderToggleStates() {
@@ -975,12 +1118,20 @@ class MainActivity : Activity() {
 
         val frontRot = settings.shouldRotatePage180(sheet.frontPageIndex, sheet.frontPageIndex, plan)
         val backRot = sheet.backPageIndex?.let { settings.shouldRotatePage180(it, it, plan) } ?: false
+        val frontBmp = if (activeHiResFrontIdx == sheet.frontPageIndex && activeHiResFrontBmp != null) {
+            activeHiResFrontBmp
+        } else {
+            thumbCache[sheet.frontPageIndex]
+        }
+        val backBmp = sheet.backPageIndex?.let { bi ->
+            if (activeHiResBackIdx == bi && activeHiResBackBmp != null) activeHiResBackBmp else thumbCache[bi]
+        }
 
         flipSheetPreview.bind(
             frontLabel = if (sheet.isDuplex) "FRONT • P${sheet.frontPageIndex + 1}" else "PAGE ${sheet.frontPageIndex + 1}",
             backLabel = sheet.backPageIndex?.let { "BACK • P${it + 1}" } ?: "BLANK",
-            frontThumb = thumbCache[sheet.frontPageIndex],
-            backThumb = sheet.backPageIndex?.let { thumbCache[it] },
+            frontThumb = frontBmp,
+            backThumb = backBmp,
             hasBackPage = sheet.backPageIndex != null,
             isDuplexSheet = sheet.isDuplex,
             orientation = plan.orientation,
@@ -988,7 +1139,13 @@ class MainActivity : Activity() {
             frontRotate180 = frontRot,
             backRotate180 = backRot,
             showBack = false,
+            canGoPrev = previewSheetIndex > 0,
+            canGoNext = previewSheetIndex < sheets.size - 1,
         )
+
+        if (document != null && (activeHiResFrontIdx != sheet.frontPageIndex || activeHiResBackIdx != (sheet.backPageIndex ?: -1))) {
+            loadActiveHighResThumbs(sheet)
+        }
 
         pairLabelView.text = "Sheet ${sheet.sheetNumber}/${sheets.size.coerceAtLeast(1)}"
         prevPairBtn.isEnabled = previewSheetIndex > 0
@@ -1060,7 +1217,8 @@ class MainActivity : Activity() {
             val backRot = sheet.backPageIndex?.let { settings.shouldRotatePage180(it, it, plan) } ?: false
 
             val sv = FlipSheetView(this).apply {
-                customDesiredHeightDp = 158f
+                customDesiredHeightDp = 290f
+                enableSheetSwipe = false
                 bind(
                     frontLabel = if (sheet.isDuplex) "FRONT • P${sheet.frontPageIndex + 1}" else "PAGE ${sheet.frontPageIndex + 1}",
                     backLabel = sheet.backPageIndex?.let { "BACK • P${it + 1}" } ?: "BLANK",
@@ -1303,6 +1461,8 @@ class MainActivity : Activity() {
     private fun handleFileSelected(uri: Uri, sourceTag: String?) {
         stopPreviewAnimation()
         thumbJob?.cancel()
+        hiResThumbJob?.cancel()
+        recycleHiResThumbs()
         recycleThumbCache()
         isConverting = true
         showAllCustomSheets = false
@@ -1320,8 +1480,9 @@ class MainActivity : Activity() {
                 )
                 previewSheetIndex = 0
                 isConverting = false
+                // Show concise banner only for Share/conversion notices (filename lives cleanly in loadedFileBar!)
                 bannerMessage = listOfNotNull(
-                    sourceTag?.let { "$it file ready: ${doc.displayName}" },
+                    sourceTag?.let { "$it file ready" },
                     doc.conversionNotice,
                 ).joinToString(" • ").ifBlank { null }
                 bannerIsError = false
@@ -1334,13 +1495,48 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun loadActiveHighResThumbs(sheet: SheetPreview) {
+        val doc = document ?: return
+        hiResThumbJob?.cancel()
+        val fIdx = sheet.frontPageIndex
+        val bIdx = sheet.backPageIndex ?: -1
+        hiResThumbJob = uiScope.launch {
+            val (fb, bb) = withContext(Dispatchers.IO) {
+                val f = PclRasterEncoder.renderPreviewThumbnail(doc.pdfFile, fIdx, 720, highRes = true)
+                val b = if (bIdx >= 0) PclRasterEncoder.renderPreviewThumbnail(doc.pdfFile, bIdx, 720, highRes = true) else null
+                f to b
+            }
+            recycleHiResThumbs()
+            activeHiResFrontIdx = fIdx
+            activeHiResFrontBmp = fb
+            activeHiResBackIdx = bIdx
+            activeHiResBackBmp = bb
+            // Update active preview thumbnails smoothly in-place without resetting flip state
+            val activeSheet = currentSheetList().getOrNull(previewSheetIndex)
+            if (activeSheet?.frontPageIndex == fIdx) {
+                flipSheetPreview.frontThumb = fb
+                if (activeSheet.backPageIndex == bIdx) flipSheetPreview.backThumb = bb
+                flipSheetPreview.invalidate()
+            }
+        }
+    }
+
+    private fun recycleHiResThumbs() {
+        activeHiResFrontBmp?.let { if (!it.isRecycled) it.recycle() }
+        activeHiResBackBmp?.let { if (!it.isRecycled) it.recycle() }
+        activeHiResFrontBmp = null
+        activeHiResBackBmp = null
+        activeHiResFrontIdx = -1
+        activeHiResBackIdx = -1
+    }
+
     private fun loadThumbnailsProgressively(doc: LoadedDocument) {
         thumbJob?.cancel()
         val countToLoad = minOf(doc.pageCount, MAX_CUSTOM_THUMBS)
         thumbJob = uiScope.launch {
             for (i in 0 until countToLoad) {
                 val bmp = withContext(Dispatchers.IO) {
-                    PclRasterEncoder.renderPreviewThumbnail(doc.pdfFile, i, 200)
+                    PclRasterEncoder.renderPreviewThumbnail(doc.pdfFile, i, 320, highRes = false)
                 } ?: break
                 thumbCache[i] = bmp
                 if (i == previewSheetIndex * 2 || i == previewSheetIndex * 2 + 1 || i <= 1) {
