@@ -98,13 +98,89 @@ enum class UsbConnectionStatus {
     ERROR,
 }
 
+data class Ieee1284Info(
+    val raw: String,
+    val manufacturer: String? = null,
+    val model: String? = null,
+    val commandSet: String? = null,
+    val deviceClass: String? = null,
+) {
+    val bestName: String?
+        get() = when {
+            !model.isNullOrBlank() && !manufacturer.isNullOrBlank() &&
+                !model.startsWith(manufacturer, ignoreCase = true) -> "$manufacturer $model"
+            !model.isNullOrBlank() -> model
+            !manufacturer.isNullOrBlank() -> manufacturer
+            else -> null
+        }
+}
+
+data class PrinterPortStatus(
+    val rawByte: Int,
+    val paperEmpty: Boolean,
+    val selected: Boolean,
+    val noError: Boolean,
+) {
+    val hasWarning: Boolean
+        get() = paperEmpty || !noError || !selected
+
+    val summary: String
+        get() {
+            val parts = mutableListOf<String>()
+            if (paperEmpty) parts.add("PAPER OUT")
+            if (!noError) parts.add("PRINTER ERROR")
+            if (!selected) parts.add("OFFLINE")
+            return if (parts.isEmpty()) "Online & Ready" else parts.joinToString(" • ")
+        }
+}
+
+data class UsbDeviceSnapshot(
+    val deviceName: String,
+    val vendorId: Int,
+    val productId: Int,
+    val vendorLabel: String?,
+    val productName: String?,
+    val manufacturerName: String?,
+    val deviceClass: Int,
+    val deviceSubclass: Int,
+    val deviceProtocol: Int,
+    val interfaceSummary: String,
+    val matchTier: Int?,
+    val tierLabel: String?,
+    val maxPacketSize: Int?,
+    val chunkSizeBytes: Int?,
+    val hasPermission: Boolean,
+    val hasBulkOut: Boolean,
+    val isSelected: Boolean = false,
+) {
+    val displayTitle: String
+        get() = when {
+            !productName.isNullOrBlank() && !manufacturerName.isNullOrBlank() &&
+                !productName.startsWith(manufacturerName, ignoreCase = true) -> "$manufacturerName $productName"
+            !productName.isNullOrBlank() -> productName
+            !vendorLabel.isNullOrBlank() -> "$vendorLabel USB Device"
+            else -> String.format(java.util.Locale.US, "USB %04X:%04X", vendorId, productId)
+        }
+}
+
 data class UsbPrinterInfo(
     val status: UsbConnectionStatus = UsbConnectionStatus.DISCONNECTED,
     val deviceName: String? = null,
     val displayName: String = "No Printer Connected",
     val vendorId: Int? = null,
     val productId: Int? = null,
+    val vendorLabel: String? = null,
     val detail: String = "Connect Canon iR3225 / iR3235 via USB OTG cable",
+    val interfaceSummary: String? = null,
+    val matchTier: Int? = null,
+    val tierLabel: String? = null,
+    val chunkSizeBytes: Int? = null,
+    val ieee1284: Ieee1284Info? = null,
+    val portStatus: PrinterPortStatus? = null,
+    val allDeviceCount: Int = 0,
+    val hasUsbHostFeature: Boolean = true,
+    val apiLevel: Int = 0,
+    val isManualSelection: Boolean = false,
 )
 
 data class LoadedDocument(
@@ -115,6 +191,7 @@ data class LoadedDocument(
     val firstPageWidth: Int,
     val firstPageHeight: Int,
     val conversionNotice: String? = null,
+    val kitkatRawPdfFallback: Boolean = false,
 )
 
 data class PrintJobSettings(

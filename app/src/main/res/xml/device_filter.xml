@@ -1,7 +1,33 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Any USB Printer Class device (0x07) -->
+    <!-- Standard USB Printer Class (0x07): wildcard + explicit subclass/protocols for older ROMs -->
     <usb-device class="7" />
-    <!-- Canon Inc. vendor ID (0x04A9 = 1193), covers iR3225 / iR3235 and other Canon imageRUNNER units -->
+    <usb-device class="7" subclass="1" />
+    <usb-device class="7" subclass="1" protocol="1" />
+    <usb-device class="7" subclass="1" protocol="2" />
+    <usb-device class="7" subclass="1" protocol="3" />
+
+    <!-- Known Copier / MFP / Printer Vendors (covers composite 0x00 / vendor-specific 0xFF devices) -->
+    <!-- Canon Inc. (0x04A9 = 1193) — iR3225 / iR3235 / imageRUNNER / PIXMA / LBP -->
     <usb-device vendor-id="1193" />
+    <!-- Xerox Corp. (0x0924 = 2340) -->
+    <usb-device vendor-id="2340" />
+    <!-- HP (0x03F0 = 1008) -->
+    <usb-device vendor-id="1008" />
+    <!-- Brother (0x04F9 = 1273) -->
+    <usb-device vendor-id="1273" />
+    <!-- Epson (0x04B8 = 1208) -->
+    <usb-device vendor-id="1208" />
+    <!-- Ricoh (0x05CA = 1482) -->
+    <usb-device vendor-id="1482" />
+    <!-- Kyocera (0x0482 = 1154) -->
+    <usb-device vendor-id="1154" />
+    <!-- Konica Minolta (0x132B = 4907) -->
+    <usb-device vendor-id="4907" />
+    <!-- Sharp (0x04DD = 1245) -->
+    <usb-device vendor-id="1245" />
+    <!-- Samsung (0x04E8 = 1256) -->
+    <usb-device vendor-id="1256" />
+    <!-- Lexmark (0x043D = 1085) -->
+    <usb-device vendor-id="1085" />
 </resources>

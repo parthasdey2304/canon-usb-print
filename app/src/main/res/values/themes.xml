@@ -1,7 +1,5 @@
 <resources>
-    <style name="Theme.CanonUsbPrint" parent="android:Theme.Material.NoActionBar">
+    <style name="Theme.CanonUsbPrint" parent="android:Theme.Holo.NoActionBar">
         <item name="android:windowBackground">#0D0F12</item>
-        <item name="android:statusBarColor">#0D0F12</item>
-        <item name="android:navigationBarColor">#0D0F12</item>
     </style>
 </resources>

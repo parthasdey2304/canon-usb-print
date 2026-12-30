@@ -11,6 +11,7 @@ import android.graphics.Typeface
 import android.graphics.pdf.PdfDocument
 import android.graphics.pdf.PdfRenderer
 import android.net.Uri
+import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
 import android.text.Layout
@@ -91,7 +92,15 @@ class OfficeToPdfConverter(private val context: Context) {
             runCatching { inputFile.delete() }
         }
 
-        val (count, w, h) = inspectPdf(finalPdf)
+        val (count, w, h, kitkatFallback) = inspectPdf(finalPdf, paperSize)
+        val finalNotice = if (kitkatFallback) {
+            listOfNotNull(
+                notice,
+                "Android 4.4 KitKat lacks native PdfRenderer — PDF streams directly via Raw PDF Direct (@PJL ENTER LANGUAGE=PDF). Quick Test Page still uses PCL 5e."
+            ).joinToString(" ")
+        } else {
+            notice
+        }
         LoadedDocument(
             displayName = displayName,
             sourceExtension = ext,
@@ -99,9 +108,17 @@ class OfficeToPdfConverter(private val context: Context) {
             pageCount = count,
             firstPageWidth = w,
             firstPageHeight = h,
-            conversionNotice = notice,
+            conversionNotice = finalNotice,
+            kitkatRawPdfFallback = kitkatFallback,
         )
     }
+
+    private data class PdfMeta(
+        val pageCount: Int,
+        val width: Int,
+        val height: Int,
+        val kitkatFallback: Boolean,
+    )
 
     private fun resolveDisplayName(uri: Uri): String {
         context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
@@ -117,14 +134,43 @@ class OfficeToPdfConverter(private val context: Context) {
         return uri.lastPathSegment?.substringAfterLast('/') ?: "document.pdf"
     }
 
-    private fun inspectPdf(file: File): Triple<Int, Int, Int> {
-        ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+    private fun inspectPdf(file: File, fallbackPaper: PaperSize): PdfMeta {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) {
+            return PdfMeta(
+                pageCount = 1,
+                width = fallbackPaper.widthPts,
+                height = fallbackPaper.heightPts,
+                kitkatFallback = true,
+            )
+        }
+        return ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
             PdfRenderer(pfd).use { renderer ->
                 require(renderer.pageCount > 0) { "The resulting PDF contains 0 pages." }
                 renderer.openPage(0).use { page ->
-                    return Triple(renderer.pageCount, page.width, page.height)
+                    PdfMeta(renderer.pageCount, page.width, page.height, false)
                 }
             }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun buildStaticLayoutCompat(
+        text: CharSequence,
+        paint: TextPaint,
+        width: Int,
+        alignment: Layout.Alignment = Layout.Alignment.ALIGN_NORMAL,
+        spacingMult: Float = 1.15f,
+        spacingAdd: Float = 2f,
+    ): StaticLayout {
+        val safeW = width.coerceAtLeast(1)
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            StaticLayout.Builder
+                .obtain(text, 0, text.length, paint, safeW)
+                .setAlignment(alignment)
+                .setLineSpacing(spacingAdd, spacingMult)
+                .build()
+        } else {
+            StaticLayout(text, paint, safeW, alignment, spacingMult, spacingAdd, true)
         }
     }
 
@@ -194,11 +240,14 @@ class OfficeToPdfConverter(private val context: Context) {
                                 val rendered = if (block.isBullet) "•  ${block.text}" else block.text
                                 val indent = if (block.isBullet) 14f else 0f
                                 val layoutWidth = (contentW - indent).toInt().coerceAtLeast(80)
-                                val layout = StaticLayout.Builder
-                                    .obtain(rendered, 0, rendered.length, paint, layoutWidth)
-                                    .setAlignment(Layout.Alignment.ALIGN_NORMAL)
-                                    .setLineSpacing(2f, 1.15f)
-                                    .build()
+                                val layout = buildStaticLayoutCompat(
+                                    text = rendered,
+                                    paint = paint,
+                                    width = layoutWidth,
+                                    alignment = Layout.Alignment.ALIGN_NORMAL,
+                                    spacingMult = 1.15f,
+                                    spacingAdd = 2f,
+                                )
 
                                 if (y + layout.height > maxY && y > margin + 2f) {
                                     nextPage()
@@ -241,9 +290,13 @@ class OfficeToPdfConverter(private val context: Context) {
                                 if (row.isEmpty()) continue
                                 val colW = contentW.toFloat() / row.size.toFloat()
                                 val layouts = row.map { cell ->
-                                    StaticLayout.Builder
-                                        .obtain(cell, 0, cell.length, cellPaint, (colW - 8f).toInt().coerceAtLeast(30))
-                                        .build()
+                                    buildStaticLayoutCompat(
+                                        text = cell,
+                                        paint = cellPaint,
+                                        width = (colW - 8f).toInt().coerceAtLeast(30),
+                                        spacingMult = 1.0f,
+                                        spacingAdd = 0f,
+                                    )
                                 }
                                 val rowH = (layouts.maxOfOrNull { it.height } ?: 12) + 8f
                                 if (y + rowH > maxY && y > margin + 2f) nextPage()
@@ -474,10 +527,13 @@ class OfficeToPdfConverter(private val context: Context) {
                                         textSize = (el.fontSizePt * (pageW / 720f)).coerceIn(8f, 44f)
                                         typeface = Typeface.create(Typeface.DEFAULT, if (el.bold) Typeface.BOLD else Typeface.NORMAL)
                                     }
-                                    val layout = StaticLayout.Builder
-                                        .obtain(el.text, 0, el.text.length, paint, width)
-                                        .setLineSpacing(2f, 1.12f)
-                                        .build()
+                                    val layout = buildStaticLayoutCompat(
+                                        text = el.text,
+                                        paint = paint,
+                                        width = width,
+                                        spacingMult = 1.12f,
+                                        spacingAdd = 2f,
+                                    )
                                     canvas.save()
                                     canvas.translate(left, top)
                                     layout.draw(canvas)
@@ -667,7 +723,13 @@ class OfficeToPdfConverter(private val context: Context) {
                 "For full fidelity, convert or re-save this document as PDF, DOCX, or PPTX.",
             )
             for (line in lines.take(2000)) {
-                val layout = StaticLayout.Builder.obtain(line, 0, line.length, paint, contentW).build()
+                val layout = buildStaticLayoutCompat(
+                    text = line,
+                    paint = paint,
+                    width = contentW,
+                    spacingMult = 1.0f,
+                    spacingAdd = 0f,
+                )
                 if (y + layout.height > maxY && y > margin + 2f) {
                     pdf.finishPage(page)
                     pNum++

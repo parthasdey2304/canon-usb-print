@@ -5,6 +5,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.pdf.PdfRenderer
+import android.os.Build
 import android.os.ParcelFileDescriptor
 import com.canonusbprint.data.DitherMode
 import com.canonusbprint.data.OutputLanguage
@@ -61,6 +62,113 @@ object PclRasterEncoder {
     }
 
     /**
+     * Pure-JVM 1-page diagnostic test sheet (works on Android 4.4 KitKat API 19 through Android 16
+     * without PdfRenderer or Bitmap allocation). Verifies real USB OTG transport end-to-end.
+     */
+    fun buildQuickTestPage(
+        plan: ResolvedDuplexPlan,
+        paper: PaperSize,
+        dpi: Int,
+        language: OutputLanguage,
+        deviceLabel: String = "Android Device",
+    ): ByteArray {
+        val out = ByteArrayOutputStream(2048)
+        out.write(buildPjlHeader(plan, copies = 1, dpi = dpi, language = language, jobName = "CanonTestPage"))
+
+        val safeDevice = deviceLabel.replace(Regex("[^\\x20-\\x7E]"), "").take(48)
+        when (language) {
+            OutputLanguage.POSTSCRIPT -> {
+                val pw = if (plan.orientation == ResolvedOrientation.LANDSCAPE) paper.heightPts else paper.widthPts
+                val ph = if (plan.orientation == ResolvedOrientation.LANDSCAPE) paper.widthPts else paper.heightPts
+                val ps = """
+                    %!PS-Adobe-3.0
+                    << /PageSize [$pw $ph] /Duplex false >> setpagedevice
+                    /Helvetica-Bold findfont 22 scalefont setfont
+                    54 ${ph - 90} moveto (Canon USB Print v2.0.0 - TEST PAGE) show
+                    /Helvetica findfont 13 scalefont setfont
+                    54 ${ph - 125} moveto (Standalone USB OTG Direct Print OK!) show
+                    54 ${ph - 150} moveto (Device: $safeDevice) show
+                    54 ${ph - 175} moveto (Paper: ${paper.label} | DPI: $dpi | Mode: POSTSCRIPT) show
+                    2 setlinewidth 40 40 ${pw - 80} ${ph - 80} rectstroke
+                    showpage
+                    %%EOF
+                """.trimIndent() + "\n"
+                out.write(ps.toByteArray(Charsets.US_ASCII))
+            }
+
+            OutputLanguage.RAW_PDF -> {
+                val streamText = "BT /F1 18 Tf 50 760 Td (Canon USB Print v2.0.0 - TEST PAGE) Tj " +
+                    "0 -28 Td /F1 12 Tf (Standalone USB OTG Direct Print OK!) Tj " +
+                    "0 -20 Td (Device: $safeDevice) Tj ET"
+                val obj1 = "1 0 obj<< /Type /Catalog /Pages 2 0 R >>endobj\n"
+                val obj2 = "2 0 obj<< /Type /Pages /Kids [3 0 R] /Count 1 >>endobj\n"
+                val obj3 = "3 0 obj<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${paper.widthPts} ${paper.heightPts}] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>endobj\n"
+                val obj4 = "4 0 obj<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>endobj\n"
+                val obj5 = "5 0 obj<< /Length ${streamText.length} >>stream\n$streamText\nendstream\nendobj\n"
+                val header = "%PDF-1.4\n"
+                out.write((header + obj1 + obj2 + obj3 + obj4 + obj5 + "%%EOF\n").toByteArray(Charsets.US_ASCII))
+            }
+
+            OutputLanguage.PCL5E -> {
+                val sb = StringBuilder()
+                sb.append(ESC).append('E') // Reset printer
+                sb.append(ESC).append("&l").append(paper.pclCode).append('A')
+                val orientCode = if (plan.orientation == ResolvedOrientation.LANDSCAPE) 1 else 0
+                sb.append(ESC).append("&l").append(orientCode).append('O')
+                sb.append(ESC).append("&l0S") // Single-sided test sheet
+                sb.append(ESC).append("&k2G") // CR->CR, LF->CR+LF so lines align neatly
+                // Draw outer border rectangle (HP-style PCL fill rule rules)
+                sb.append(ESC).append("*p150x150Y").append(ESC).append("*c1950a12b0P")
+                sb.append(ESC).append("*p150x820Y").append(ESC).append("*c1950a12b0P")
+                sb.append(ESC).append("*p150x150Y").append(ESC).append("*c12a682b0P")
+                sb.append(ESC).append("*p2088x150Y").append(ESC).append("*c12a682b0P")
+                // Crisp text lines
+                sb.append(ESC).append("(s0p10h18v0s3b3T") // Bold larger font
+                sb.append(ESC).append("*p240x280Y")
+                sb.append("Canon USB Print v2.0.0 - TEST PAGE\n")
+                sb.append(ESC).append("(s0p12h12v0s0b3T") // Regular font
+                sb.append(ESC).append("*p240x390Y")
+                sb.append("Status: Standalone USB OTG print pipeline is WORKING.\n")
+                sb.append(ESC).append("*p240x460Y")
+                sb.append("Device: ").append(safeDevice).append('\n')
+                sb.append(ESC).append("*p240x530Y")
+                sb.append("Paper: ").append(paper.label.replace("×", "x")).append(" | Language: PCL 5e | DPI: ").append(dpi).append('\n')
+                sb.append(ESC).append("*p240x600Y")
+                sb.append("Duplex auto-binding rule ready: Portrait=LONGEDGE, Landscape=SHORTEDGE.\n")
+                sb.append(ESC).append("*p240x670Y")
+                sb.append("No Canon Direct Connect app required.\n")
+                sb.append('\u000C')
+                sb.append(ESC).append('E')
+                out.write(sb.toString().toByteArray(Charsets.US_ASCII))
+            }
+        }
+
+        out.write(buildPjlFooter())
+        return out.toByteArray()
+    }
+
+    /** Renders a small preview thumbnail for DuplexDiagramView (returns null on API 19..20). */
+    fun renderPreviewThumbnail(pdfFile: File, pageIndex: Int, maxWidthPx: Int = 260): Bitmap? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) return null
+        return runCatching {
+            ParcelFileDescriptor.open(pdfFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                PdfRenderer(pfd).use { renderer ->
+                    if (pageIndex !in 0 until renderer.pageCount) return null
+                    renderer.openPage(pageIndex).use { page ->
+                        val scale = maxWidthPx.toFloat() / page.width.toFloat().coerceAtLeast(1f)
+                        val w = (page.width * scale).roundToInt().coerceIn(32, maxWidthPx)
+                        val h = (page.height * scale).roundToInt().coerceIn(32, (maxWidthPx * 1.6f).roundToInt())
+                        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                        Canvas(bmp).drawColor(Color.WHITE)
+                        page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                        bmp
+                    }
+                }
+            }
+        }.getOrNull()
+    }
+
+    /**
      * Streams a complete print job directly into [output], encoding one page at a time
      * and recycling every page bitmap immediately.
      */
@@ -74,6 +182,41 @@ object PclRasterEncoder {
     ) {
         val ctx = currentCoroutineContext()
         require(pageIndices.isNotEmpty()) { "No pages selected to print." }
+
+        // Android 4.4 KitKat (API 19-20) has no native PdfRenderer: allow raw PDF direct passthrough cleanly.
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) {
+            if (settings.outputLanguage != OutputLanguage.RAW_PDF) {
+                error(
+                    "Android 4.4 KitKat (API ${Build.VERSION.SDK_INT}) does not include PdfRenderer for rasterizing " +
+                        "PDF pages to ${settings.outputLanguage.label}. Switch Output Language to 'Raw PDF Direct' in " +
+                        "Settings, or tap 'Test Page' to verify PCL 5e USB printing."
+                )
+            }
+            val plan = resolveDuplexPlan(
+                sideMode = settings.sideMode,
+                requestedOrientation = settings.orientation,
+                pageWidth = settings.paperSize.widthPts,
+                pageHeight = settings.paperSize.heightPts,
+                evenPageFlip180 = false,
+            )
+            output.write(
+                buildPjlHeader(plan, settings.copies, settings.dpi, OutputLanguage.RAW_PDF, jobName)
+            )
+            onPageProgress(0, 1, "Streaming raw PDF (KitKat mode)...")
+            pdfFile.inputStream().use { input ->
+                val buf = ByteArray(4 * 1024)
+                while (true) {
+                    ctx.ensureActive()
+                    val n = input.read(buf)
+                    if (n <= 0) break
+                    output.write(buf, 0, n)
+                }
+            }
+            output.write(buildPjlFooter())
+            output.flush()
+            onPageProgress(1, 1, "Raw PDF sent.")
+            return
+        }
 
         ParcelFileDescriptor.open(pdfFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
             PdfRenderer(pfd).use { renderer ->
