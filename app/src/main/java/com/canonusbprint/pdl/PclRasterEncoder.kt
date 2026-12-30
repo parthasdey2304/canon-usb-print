@@ -147,8 +147,13 @@ object PclRasterEncoder {
         return out.toByteArray()
     }
 
-    /** Renders a small preview thumbnail for DuplexDiagramView (returns null on API 19..20). */
-    fun renderPreviewThumbnail(pdfFile: File, pageIndex: Int, maxWidthPx: Int = 260): Bitmap? {
+    /** Renders a crisp preview thumbnail (highRes=true keeps ARGB_8888 for legible main preview). */
+    fun renderPreviewThumbnail(
+        pdfFile: File,
+        pageIndex: Int,
+        maxWidthPx: Int = 320,
+        highRes: Boolean = false,
+    ): Bitmap? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) return null
         return runCatching {
             ParcelFileDescriptor.open(pdfFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
@@ -161,12 +166,16 @@ object PclRasterEncoder {
                         val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
                         Canvas(bmp).drawColor(Color.WHITE)
                         page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                        val compact = bmp.copy(Bitmap.Config.RGB_565, false)
-                        if (compact != null) {
-                            bmp.recycle()
-                            compact
-                        } else {
+                        if (highRes) {
                             bmp
+                        } else {
+                            val compact = bmp.copy(Bitmap.Config.RGB_565, false)
+                            if (compact != null) {
+                                bmp.recycle()
+                                compact
+                            } else {
+                                bmp
+                            }
                         }
                     }
                 }

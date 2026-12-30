@@ -19,12 +19,15 @@ import com.canonusbprint.data.ResolvedOrientation
 import kotlin.math.abs
 
 /**
- * Interactive, pure-Android 3D physical sheet View (API 19+).
- * Supports:
- *  - Tap or swipe (horizontal or vertical!) to flip Front <-> Back with real 3D perspective
- *  - Horizontal Book Flip (rotationY over left edge) vs Vertical Calendar Flip (rotationX over top edge)
- *  - Slide-off-stack removal animation when moving to the next physical sheet
- *  - Per-page 180° rotation preview so upside-down back pages are caught before printing
+ * Large, interactive, pure-Android 3D physical sheet View (API 19+).
+ *
+ * Dual-gesture support:
+ *  - DOUBLE-SIDED / CUSTOM DUPLEX:
+ *      • Center area (on the page): tap or swipe to flip Front <-> Back in 3D.
+ *      • Left / Right side strips (outside center): tap or swipe to switch to Prev / Next physical paper
+ *        WITHOUT flipping the current sheet!
+ *  - SINGLE-SIDED:
+ *      • Swipe left / right anywhere (or tap side arrows) to move to Next / Prev page smoothly.
  */
 class FlipSheetView(context: Context) : View(context) {
 
@@ -55,30 +58,47 @@ class FlipSheetView(context: Context) : View(context) {
     var frontRotate180: Boolean = false
     var backRotate180: Boolean = false
     var hasBackPage: Boolean = true
-    var customDesiredHeightDp: Float = 186f
+    var customDesiredHeightDp: Float = 380f
     var interactiveSwipe: Boolean = true
+    var enableSheetSwipe: Boolean = false
+    var canGoPrev: Boolean = false
+    var canGoNext: Boolean = false
 
     var onFlippedListener: ((showingBack: Boolean) -> Unit)? = null
+    var onNextSheetListener: (() -> Unit)? = null
+    var onPrevSheetListener: (() -> Unit)? = null
 
     private var touchStartX = 0f
     private var touchStartY = 0f
+    private var startedInSideZone = 0 // -1 left gutter, +1 right gutter, 0 center
     private var animating = false
+    private var lastSheetRect = RectF()
 
     private val stackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#2A313D") }
     private val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.BLACK }
     private val sheetPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
+    private val bmpPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.parseColor("#FFD60A")
         style = Paint.Style.STROKE
-        strokeWidth = dp(2.2f)
+        strokeWidth = dp(2.4f)
     }
     private val spinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.parseColor("#38BDF8")
         style = Paint.Style.STROKE
         strokeWidth = dp(3.5f)
-        pathEffect = DashPathEffect(floatArrayOf(dp(5f), dp(4f)), 0f)
+        pathEffect = DashPathEffect(floatArrayOf(dp(6f), dp(4f)), 0f)
     }
-    private val badgeBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#0D0F12") }
+    private val sideZoneBg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#2238BDF8")
+    }
+    private val sideArrowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#38BDF8")
+        textSize = dp(28f)
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        textAlign = Paint.Align.CENTER
+    }
+    private val badgeBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#CC0D0F12") }
     private val badgeWarnBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#FFD60A") }
     private val badgeText = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
@@ -88,13 +108,13 @@ class FlipSheetView(context: Context) : View(context) {
     }
     private val upText = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.parseColor("#0D0F12")
-        textSize = dp(13f)
+        textSize = dp(15f)
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         textAlign = Paint.Align.CENTER
     }
     private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.parseColor("#94A3B8")
-        strokeWidth = dp(2f)
+        strokeWidth = dp(2.4f)
     }
     private val hintText = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.parseColor("#B4BDCB")
@@ -104,7 +124,7 @@ class FlipSheetView(context: Context) : View(context) {
     }
 
     init {
-        cameraDistance = 8000f * density
+        cameraDistance = 10000f * density
     }
 
     fun bind(
@@ -119,6 +139,8 @@ class FlipSheetView(context: Context) : View(context) {
         frontRotate180: Boolean,
         backRotate180: Boolean,
         showBack: Boolean = false,
+        canGoPrev: Boolean = this.canGoPrev,
+        canGoNext: Boolean = this.canGoNext,
     ) {
         this.frontLabel = frontLabel
         this.backLabel = backLabel
@@ -131,6 +153,8 @@ class FlipSheetView(context: Context) : View(context) {
         this.frontRotate180 = frontRotate180
         this.backRotate180 = backRotate180
         this.showingBack = showBack && isDuplexSheet
+        this.canGoPrev = canGoPrev
+        this.canGoNext = canGoNext
         rotationX = 0f
         rotationY = 0f
         translationX = 0f
@@ -161,16 +185,15 @@ class FlipSheetView(context: Context) : View(context) {
         }
         animating = true
         val horiz = flipDirection == FlipDirection.HORIZONTAL
-        val prop = if (horiz) "rotationY" else "rotationX"
 
-        val firstHalf = animate().setDuration(220L).setInterpolator(AccelerateInterpolator())
+        val firstHalf = animate().setDuration(210L).setInterpolator(AccelerateInterpolator())
         if (horiz) firstHalf.rotationY(90f) else firstHalf.rotationX(90f)
         firstHalf.setListener(object : AnimatorListenerAdapter() {
             override fun onAnimationEnd(animation: Animator) {
                 showingBack = targetBack
                 invalidate()
                 if (horiz) rotationY = -90f else rotationX = -90f
-                val secondHalf = animate().setDuration(240L).setInterpolator(DecelerateInterpolator())
+                val secondHalf = animate().setDuration(230L).setInterpolator(DecelerateInterpolator())
                 if (horiz) secondHalf.rotationY(0f) else secondHalf.rotationX(0f)
                 secondHalf.setListener(object : AnimatorListenerAdapter() {
                     override fun onAnimationEnd(animation: Animator) {
@@ -181,20 +204,31 @@ class FlipSheetView(context: Context) : View(context) {
                 }).start()
             }
         }).start()
-        @Suppress("UNUSED_VARIABLE")
-        val unused = prop
     }
 
-    /** Slides the current finished physical sheet off the stack and reveals the next sheet via [swapContent]. */
-    fun animateSheetOutAndSwap(swapContent: () -> Unit, onComplete: (() -> Unit)? = null) {
+    /**
+     * Slides the current physical sheet off the stack and reveals the next/previous sheet via [swapContent].
+     *  - [forward] = true  -> slides out to left/right and next enters cleanly (next physical paper)
+     *  - [forward] = false -> slides out opposite direction (previous physical paper)
+     */
+    fun animateSheetOutAndSwap(
+        swapContent: () -> Unit,
+        forward: Boolean = true,
+        onComplete: (() -> Unit)? = null,
+    ) {
         animate().cancel()
         animating = true
-        val exitDist = (width.takeIf { it > 0 } ?: dp(260f).toInt()).toFloat() * 0.9f
+        val w = (width.takeIf { it > 0 } ?: dp(300f).toInt()).toFloat()
+        val exitX = if (forward) -w * 0.85f else w * 0.85f
+        val enterX = if (forward) dp(42f) else -dp(42f)
+        val rotOut = if (forward) -5f else 5f
+        val rotIn = if (forward) 2f else -2f
+
         animate()
-            .translationX(exitDist)
-            .rotation(6f)
+            .translationX(exitX)
+            .rotation(rotOut)
             .alpha(0f)
-            .setDuration(280L)
+            .setDuration(220L)
             .setInterpolator(AccelerateInterpolator())
             .setListener(object : AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: Animator) {
@@ -202,8 +236,8 @@ class FlipSheetView(context: Context) : View(context) {
                     showingBack = false
                     rotationX = 0f
                     rotationY = 0f
-                    translationX = -dp(24f)
-                    rotation = -1.5f
+                    translationX = enterX
+                    rotation = rotIn
                     scaleX = 0.94f
                     scaleY = 0.94f
                     alpha = 0f
@@ -214,7 +248,7 @@ class FlipSheetView(context: Context) : View(context) {
                         .scaleX(1f)
                         .scaleY(1f)
                         .alpha(1f)
-                        .setDuration(240L)
+                        .setDuration(220L)
                         .setInterpolator(DecelerateInterpolator())
                         .setListener(object : AnimatorListenerAdapter() {
                             override fun onAnimationEnd(animation: Animator) {
@@ -229,18 +263,19 @@ class FlipSheetView(context: Context) : View(context) {
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (!interactiveSwipe || !isDuplexSheet) return super.onTouchEvent(event)
+        if (!interactiveSwipe) return super.onTouchEvent(event)
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 touchStartX = event.x
                 touchStartY = event.y
+                startedInSideZone = classifySideZone(event.x)
                 parent?.requestDisallowInterceptTouchEvent(false)
                 return true
             }
             MotionEvent.ACTION_MOVE -> {
                 val dx = abs(event.x - touchStartX)
                 val dy = abs(event.y - touchStartY)
-                if (flipDirection == FlipDirection.HORIZONTAL && dx > dp(18f) && dx > dy) {
+                if (dx > dp(12f) && dx > dy) {
                     parent?.requestDisallowInterceptTouchEvent(true)
                 }
             }
@@ -248,10 +283,58 @@ class FlipSheetView(context: Context) : View(context) {
                 parent?.requestDisallowInterceptTouchEvent(false)
                 val dx = event.x - touchStartX
                 val dy = event.y - touchStartY
-                val swipeThreshold = dp(28f)
-                val isSwipe = abs(dx) > swipeThreshold || abs(dy) > swipeThreshold
-                val isTap = abs(dx) < dp(12f) && abs(dy) < dp(12f)
-                if (isTap || isSwipe) {
+                val absDx = abs(dx)
+                val absDy = abs(dy)
+                val isHorizSwipe = absDx > dp(28f) && absDx > absDy
+                val isVertSwipe = absDy > dp(28f) && absDy > absDx
+                val isTap = absDx < dp(12f) && absDy < dp(12f)
+
+                if (!isDuplexSheet) {
+                    // Single-sided mode: horizontal swipe anywhere changes page!
+                    if (isHorizSwipe) {
+                        if (dx < 0f && canGoNext) {
+                            onNextSheetListener?.invoke()
+                            return true
+                        } else if (dx > 0f && canGoPrev) {
+                            onPrevSheetListener?.invoke()
+                            return true
+                        }
+                    } else if (isTap && enableSheetSwipe) {
+                        if (startedInSideZone == 1 && canGoNext) {
+                            onNextSheetListener?.invoke()
+                            return true
+                        } else if (startedInSideZone == -1 && canGoPrev) {
+                            onPrevSheetListener?.invoke()
+                            return true
+                        }
+                    }
+                    return true
+                }
+
+                // Double-sided / Custom Duplex mode:
+                // Outer left/right side strips navigate physical sheets WITHOUT flipping!
+                if (enableSheetSwipe && startedInSideZone != 0) {
+                    if (isHorizSwipe) {
+                        if (dx < 0f && canGoNext) {
+                            onNextSheetListener?.invoke()
+                            return true
+                        } else if (dx > 0f && canGoPrev) {
+                            onPrevSheetListener?.invoke()
+                            return true
+                        }
+                    } else if (isTap) {
+                        if (startedInSideZone == 1 && canGoNext) {
+                            onNextSheetListener?.invoke()
+                            return true
+                        } else if (startedInSideZone == -1 && canGoPrev) {
+                            onPrevSheetListener?.invoke()
+                            return true
+                        }
+                    }
+                }
+
+                // Center area (on the page): tap or swipe flips Front <-> Back in 3D!
+                if (isTap || isHorizSwipe || isVertSwipe) {
                     toggleFlipAnimated()
                     return true
                 }
@@ -261,6 +344,19 @@ class FlipSheetView(context: Context) : View(context) {
             }
         }
         return super.onTouchEvent(event)
+    }
+
+    /** Returns -1 for left side gutter, +1 for right side gutter, 0 for center page area. */
+    private fun classifySideZone(x: Float): Int {
+        if (!enableSheetSwipe || width <= 0) return 0
+        val strip = width * 0.16f
+        val leftBoundary = if (lastSheetRect.width() > 0f) maxOf(strip, lastSheetRect.left - dp(2f)) else strip
+        val rightBoundary = if (lastSheetRect.width() > 0f) minOf(width - strip, lastSheetRect.right + dp(2f)) else (width - strip)
+        return when {
+            x <= leftBoundary -> -1
+            x >= rightBoundary -> 1
+            else -> 0
+        }
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
@@ -275,9 +371,11 @@ class FlipSheetView(context: Context) : View(context) {
         val h = height.toFloat()
         if (w <= 0f || h <= 0f) return
 
+        // Reserve subtle side arrow gutters when sheet-swiping is enabled on main preview
+        val sidePad = if (enableSheetSwipe) dp(30f) else dp(12f)
         val aspect = if (orientation == ResolvedOrientation.LANDSCAPE) 1.38f else 0.72f
-        val maxH = h - dp(30f)
-        val maxW = w - dp(28f)
+        val maxH = h - dp(26f)
+        val maxW = w - sidePad * 2f
         var sheetW = maxH * aspect
         var sheetH = maxH
         if (sheetW > maxW) {
@@ -285,8 +383,23 @@ class FlipSheetView(context: Context) : View(context) {
             sheetH = sheetW / aspect
         }
         val left = (w - sheetW) / 2f
-        val top = dp(8f) + (maxH - sheetH) / 2f
+        val top = dp(4f) + (maxH - sheetH) / 2f
         val rect = RectF(left, top, left + sheetW, top + sheetH)
+        lastSheetRect.set(rect)
+
+        // Subtle side page-turn strips & chevron arrows so users instantly see where to swipe/tap for next/prev sheet
+        if (enableSheetSwipe) {
+            if (canGoPrev) {
+                val gLeft = RectF(0f, rect.top, dp(26f), rect.bottom)
+                canvas.drawRect(gLeft, sideZoneBg)
+                canvas.drawText("‹", gLeft.centerX(), gLeft.centerY() + dp(10f), sideArrowPaint)
+            }
+            if (canGoNext) {
+                val gRight = RectF(w - dp(26f), rect.top, w, rect.bottom)
+                canvas.drawRect(gRight, sideZoneBg)
+                canvas.drawText("›", gRight.centerX(), gRight.centerY() + dp(10f), sideArrowPaint)
+            }
+        }
 
         // Subtle underlying stack sheet silhouette
         canvas.drawRect(rect.left + dp(7f), rect.top + dp(7f), rect.right + dp(7f), rect.bottom + dp(7f), shadowPaint)
@@ -302,30 +415,30 @@ class FlipSheetView(context: Context) : View(context) {
 
         if (isBack && !hasBackPage) {
             upText.color = Color.parseColor("#64748B")
-            canvas.drawText("BLANK BACK", rect.centerX(), rect.centerY() + dp(4f), upText)
+            canvas.drawText("BLANK BACK", rect.centerX(), rect.centerY() + dp(5f), upText)
             upText.color = Color.parseColor("#0D0F12")
         } else if (thumb != null && !thumb.isRecycled) {
-            val inset = dp(4f)
+            val inset = dp(3f)
             val dst = RectF(rect.left + inset, rect.top + inset, rect.right - inset, rect.bottom - inset)
             canvas.save()
             if (rot180) {
                 canvas.rotate(180f, dst.centerX(), dst.centerY())
             }
-            canvas.drawBitmap(thumb, null, dst, null)
+            canvas.drawBitmap(thumb, null, dst, bmpPaint)
             canvas.restore()
         } else {
             canvas.save()
             if (rot180) {
                 canvas.rotate(180f, rect.centerX(), rect.centerY())
             }
-            val padX = rect.width() * 0.16f
-            canvas.drawText("TOP ↑", rect.centerX(), rect.top + dp(28f), upText)
-            var y = rect.top + dp(40f)
+            val padX = rect.width() * 0.14f
+            canvas.drawText("TOP ↑", rect.centerX(), rect.top + dp(40f), upText)
+            var y = rect.top + dp(58f)
             var lineIdx = 0
-            while (y < rect.bottom - dp(16f) && lineIdx < 6) {
-                val trim = if (lineIdx == 5) rect.width() * 0.28f else 0f
+            while (y < rect.bottom - dp(22f) && lineIdx < 9) {
+                val trim = if (lineIdx == 8) rect.width() * 0.30f else 0f
                 canvas.drawLine(rect.left + padX, y, rect.right - padX - trim, y, linePaint)
-                y += dp(11f)
+                y += dp(14f)
                 lineIdx++
             }
             canvas.restore()
@@ -344,29 +457,34 @@ class FlipSheetView(context: Context) : View(context) {
             }
         }
 
-        // Corner page badge
-        val badgeW = dp(86f).coerceAtMost(rect.width() - dp(10f))
-        val bRect = RectF(rect.left + dp(5f), rect.top + dp(5f), rect.left + dp(5f) + badgeW, rect.top + dp(22f))
+        // Compact corner page badge
+        val badgeW = dp(82f).coerceAtMost(rect.width() - dp(10f))
+        val bRect = RectF(rect.left + dp(4f), rect.top + dp(4f), rect.left + dp(4f) + badgeW, rect.top + dp(20f))
         canvas.drawRect(bRect, badgeBg)
         badgeText.color = if (isBack) Color.parseColor("#38BDF8") else Color.parseColor("#FFD60A")
         canvas.drawText(label, bRect.centerX(), bRect.centerY() + dp(3.5f), badgeText)
 
         // 180° indicator badge if rotated
         if (rot180 && (!isBack || hasBackPage)) {
-            val wRect = RectF(rect.right - dp(38f), rect.top + dp(5f), rect.right - dp(5f), rect.top + dp(22f))
+            val wRect = RectF(rect.right - dp(38f), rect.top + dp(4f), rect.right - dp(4f), rect.top + dp(20f))
             canvas.drawRect(wRect, badgeWarnBg)
             badgeText.color = Color.BLACK
             canvas.drawText("180°", wRect.centerX(), wRect.centerY() + dp(3.5f), badgeText)
         }
 
-        // Bottom caption explaining swipe/flip axis
+        // Bottom hint explaining both flip and side-swipe gestures
         val footer = when {
+            !isDuplexSheet && enableSheetSwipe -> "SWIPE ‹ › ANYWHERE: PREV / NEXT PAGE"
             !isDuplexSheet -> "SINGLE SHEET • SLIDES OFF FOR NEXT PAGE"
+            enableSheetSwipe && flipDirection == FlipDirection.HORIZONTAL ->
+                "CENTER: ⇄ FLIP  •  SIDES ‹ ›: PREV/NEXT PAPER"
+            enableSheetSwipe ->
+                "CENTER: ⇅ FLIP  •  SIDES ‹ ›: PREV/NEXT PAPER"
             flipDirection == FlipDirection.HORIZONTAL ->
-                if (isBack) "BACK • TAP/SWIPE ⇄ TO SHOW FRONT" else "FRONT • TAP/SWIPE ⇄ BOOK FLIP"
+                if (isBack) "BACK • TAP/SWIPE ⇄ FOR FRONT" else "FRONT • TAP/SWIPE ⇄ BOOK FLIP"
             else ->
-                if (isBack) "BACK • TAP/SWIPE ⇅ TO SHOW FRONT" else "FRONT • TAP/SWIPE ⇅ CALENDAR FLIP"
+                if (isBack) "BACK • TAP/SWIPE ⇅ FOR FRONT" else "FRONT • TAP/SWIPE ⇅ CALENDAR FLIP"
         }
-        canvas.drawText(footer, w / 2f, h - dp(6f), hintText)
+        canvas.drawText(footer, w / 2f, h - dp(5f), hintText)
     }
 }
