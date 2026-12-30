@@ -12,8 +12,8 @@ android {
         // Supports Android 4.4 KitKat (API 19) all the way through Android 15/16 (API 35/36)
         minSdk = 19
         targetSdk = 35
-        versionCode = 5
-        versionName = "2.3.0"
+        versionCode = 6
+        versionName = "2.4.0"
 
         testInstrumentationRunner = "android.test.runner.AndroidJUnitRunner"
     }

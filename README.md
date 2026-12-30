@@ -1,8 +1,11 @@
-# Canon USB Print (iR3225 / iR3235) — Standalone v2.3.0
+# Canon USB Print (iR3225 / iR3235) — Standalone v2.4.0
 
 Lightweight, offline-first **Android app (Kotlin + Pure Android Views, `minSdk 19` Android 4.4 KitKat → `targetSdk 35` Android 15/16)** for printing **PDF, Word (`.doc`/`.docx`), and PowerPoint (`.ppt`/`.pptx`)** directly to a **Canon imageRUNNER iR3225 / iR3235** (plus Xerox, HP, Brother, Epson, Ricoh, Kyocera, Konica Minolta, Sharp, Samsung, Lexmark) over **USB OTG** — **zero Canon Direct Connect app needed**, zero ads, zero cloud, rock-solid duplex orientation handling.
 
-## What's New in v2.3.0
+## What's New in v2.4.0
+- **Live Green/Red Connection Status in Header:** Replaced the `"Standalone OTG • Share • Auto-Update"` subtitle under **`CANON USB PRINT`** with a bold, unmistakable live status label: **`● Connected`** (green), **`● Tap ALLOW USB`** (yellow), **`● USB Error`** (red), or **`● Not Connected`** (red). Tap the status text anytime to open USB Diagnostics.
+
+## Previous v2.3.0 Highlights
 - **Decluttered Top Workspace:**
   - **Auto-Hidden Disconnected USB Card:** When no printer is plugged in, the entire `Disconnected / Check OTG adapter` box is hidden — leaving just a compact status dot (`●`) next to `DIAG` & `SET` (tapping opens Diagnostics). When a printer needs permission or connects, a sleek actionable bar appears automatically.
   - **Compact Loaded File Bar:** Once a document is selected or shared, the large `1. DOCUMENT / SELECT FILE` card collapses completely into a compact yellowish top bar displaying the filename, metadata, a **`SELECT`** button (to pick another PDF/DOC/DOCX/PPT/PPTX), and a **`×`** button (to clear it).
