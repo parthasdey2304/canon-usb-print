@@ -1,8 +1,12 @@
-# Canon USB Print (iR3225 / iR3235) — Standalone v2.4.0
+# Canon USB Print (iR3225 / iR3235) — Standalone v2.5.0
 
 Lightweight, offline-first **Android app (Kotlin + Pure Android Views, `minSdk 19` Android 4.4 KitKat → `targetSdk 35` Android 15/16)** for printing **PDF, Word (`.doc`/`.docx`), and PowerPoint (`.ppt`/`.pptx`)** directly to a **Canon imageRUNNER iR3225 / iR3235** (plus Xerox, HP, Brother, Epson, Ricoh, Kyocera, Konica Minolta, Sharp, Samsung, Lexmark) over **USB OTG** — **zero Canon Direct Connect app needed**, zero ads, zero cloud, rock-solid duplex orientation handling.
 
-## What's New in v2.4.0
+## What's New in v2.5.0
+- **Settings Gear Icon:** Replaced the top-right **`SET`** text button with a crisp, resolution-independent gear icon (`GearIconDrawable`, API 19–36; highlights yellow when an update is ready).
+- **Direct Green `INSTALL` Update Banner:** When a newer release is available on GitHub Releases, the top update banner shows `"New version vX.Y.Z available on GitHub Releases"` with a **green `INSTALL` button** (no `×` dismiss cross, no `"Tap SET"` text). Tapping **`INSTALL`** downloads straight into `cacheDir/updates/update.apk` with live progress, verifies ZIP + `SHA-256`, opens Android's installer, and auto-deletes the APK after updating.
+
+## Previous v2.4.0 Highlights
 - **Live Green/Red Connection Status in Header:** Replaced the `"Standalone OTG • Share • Auto-Update"` subtitle under **`CANON USB PRINT`** with a bold, unmistakable live status label: **`● Connected`** (green), **`● Tap ALLOW USB`** (yellow), **`● USB Error`** (red), or **`● Not Connected`** (red). Tap the status text anytime to open USB Diagnostics.
 
 ## Previous v2.3.0 Highlights

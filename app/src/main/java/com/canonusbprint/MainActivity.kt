@@ -7,7 +7,11 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorFilter
+import android.graphics.Paint
+import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
@@ -24,6 +28,8 @@ import android.view.ViewGroup
 import android.widget.Button
 import android.widget.CompoundButton
 import android.widget.EditText
+import android.widget.ImageButton
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
@@ -153,7 +159,11 @@ class MainActivity : Activity() {
     // Dynamic UI references
     private lateinit var headerUsbStatusView: TextView
     private lateinit var usbCard: LinearLayout
-    private lateinit var settingsHeaderBtn: Button
+    private lateinit var settingsHeaderBtn: ImageButton
+    private lateinit var updateBannerCard: LinearLayout
+    private lateinit var updateBannerTextView: TextView
+    private lateinit var updateBannerProg: ProgressBar
+    private lateinit var updateBannerInstallBtn: Button
     private lateinit var usbStatusDot: TextView
     private lateinit var usbTitleView: TextView
     private lateinit var usbDetailView: TextView
@@ -348,6 +358,7 @@ class MainActivity : Activity() {
         }
 
         content.addView(buildUsbBannerCard(), cardMargins())
+        content.addView(buildUpdateBannerCard(), cardMargins())
         content.addView(buildLoadedFileBar(), cardMargins())
         content.addView(buildAlertBannerCard(), cardMargins())
         content.addView(buildFileCard(), cardMargins())
@@ -406,13 +417,14 @@ class MainActivity : Activity() {
                     ).apply { rightMargin = dp(6) }
                 }
             )
-            settingsHeaderBtn = makeButton("SET", NEO_SURFACE_ALT, NEO_WHITE, NEO_BORDER) { showSettingsDialog() }.apply {
-                setPadding(dp(10), dp(6), dp(10), dp(6))
-                textSize = 11f
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                    dp(36),
-                )
+            settingsHeaderBtn = ImageButton(context).apply {
+                contentDescription = "Settings"
+                scaleType = ImageView.ScaleType.CENTER_INSIDE
+                background = flatBox(NEO_SURFACE_ALT, NEO_BORDER, 2)
+                setImageDrawable(GearIconDrawable(NEO_WHITE))
+                setPadding(dp(7), dp(7), dp(7), dp(7))
+                layoutParams = LinearLayout.LayoutParams(dp(38), dp(36))
+                setOnClickListener { showSettingsDialog() }
             }
             addView(settingsHeaderBtn)
         }
@@ -500,6 +512,62 @@ class MainActivity : Activity() {
         )
         bannerCard.addView(row)
         return bannerCard
+    }
+
+    /** Dedicated top update banner with a direct green INSTALL button and NO dismiss cross. */
+    private fun buildUpdateBannerCard(): View {
+        updateBannerCard = neoCard(NEO_SURFACE_ALT, NEO_GREEN).apply {
+            visibility = View.GONE
+            setPadding(dp(10), dp(8), dp(14), dp(12))
+        }
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        updateBannerTextView = makeText("", 11.5f, NEO_WHITE, bold = true).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        row.addView(updateBannerTextView)
+        updateBannerInstallBtn = makeButton("INSTALL", NEO_GREEN, NEO_BLACK, NEO_BLACK) {
+            val rel = availableRelease ?: return@makeButton
+            startDirectUpdateInstall(
+                release = rel,
+                onStatus = { msg, color ->
+                    updateBannerTextView.setTextColor(color)
+                    updateBannerTextView.text = msg
+                },
+                onProgress = { pct, visible ->
+                    updateBannerProg.visibility = if (visible) View.VISIBLE else View.GONE
+                    updateBannerProg.progress = pct
+                },
+                onBusyChanged = { busy ->
+                    updateBannerInstallBtn.isEnabled = !busy
+                    updateBannerInstallBtn.alpha = if (busy) 0.55f else 1f
+                    updateBannerInstallBtn.text = if (busy) "..." else "INSTALL"
+                },
+            )
+        }.apply {
+            textSize = 11f
+            setPadding(dp(12), dp(4), dp(12), dp(4))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                dp(36),
+            ).apply { leftMargin = dp(8) }
+        }
+        row.addView(updateBannerInstallBtn)
+        updateBannerCard.addView(row)
+
+        updateBannerProg = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            progress = 0
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(7),
+            ).apply { topMargin = dp(6) }
+        }
+        updateBannerCard.addView(updateBannerProg)
+        return updateBannerCard
     }
 
     /** Compact yellowish bar shown at the top once a file is loaded (replaces the big Select File card). */
@@ -2033,17 +2101,15 @@ class MainActivity : Activity() {
             when (val res = updater.checkForUpdates()) {
                 is UpdateCheckResult.UpdateAvailable -> {
                     availableRelease = res.release
-                    lastUpdateStatusText = "Update ${res.release.tagName} available!"
+                    lastUpdateStatusText = "New version ${res.release.tagName} available on GitHub Releases."
                     refreshSettingsUpdateBadge()
-                    if (bannerMessage.isNullOrBlank()) {
-                        showBanner(
-                            "New version ${res.release.tagName} is available on GitHub Releases. Tap SET to download & install.",
-                            isError = false,
-                        )
-                    }
+                    renderUpdateBanner()
                 }
                 is UpdateCheckResult.UpToDate -> {
+                    availableRelease = null
                     lastUpdateStatusText = "Up to date (latest: ${res.latestTag})."
+                    refreshSettingsUpdateBadge()
+                    renderUpdateBanner()
                 }
                 else -> {
                     // Stay quiet on background check if offline or repo is private without a saved token
@@ -2052,16 +2118,76 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun renderUpdateBanner() {
+        if (!::updateBannerCard.isInitialized) return
+        val rel = availableRelease
+        if (rel == null) {
+            updateBannerCard.visibility = View.GONE
+            return
+        }
+        updateBannerCard.visibility = View.VISIBLE
+        if (!isDownloadingUpdate) {
+            updateBannerTextView.setTextColor(NEO_WHITE)
+            updateBannerTextView.text = "New version ${rel.tagName} available on GitHub Releases"
+            updateBannerProg.visibility = View.GONE
+            updateBannerInstallBtn.text = "INSTALL"
+            updateBannerInstallBtn.isEnabled = true
+            updateBannerInstallBtn.alpha = 1f
+        }
+    }
+
     private fun refreshSettingsUpdateBadge() {
         if (!::settingsHeaderBtn.isInitialized) return
         if (availableRelease != null) {
-            settingsHeaderBtn.text = "SET •"
             settingsHeaderBtn.background = flatBox(NEO_YELLOW, NEO_BLACK, 2)
-            settingsHeaderBtn.setTextColor(NEO_BLACK)
+            settingsHeaderBtn.setImageDrawable(GearIconDrawable(NEO_BLACK))
         } else {
-            settingsHeaderBtn.text = "SET"
             settingsHeaderBtn.background = flatBox(NEO_SURFACE_ALT, NEO_BORDER, 2)
-            settingsHeaderBtn.setTextColor(NEO_WHITE)
+            settingsHeaderBtn.setImageDrawable(GearIconDrawable(NEO_WHITE))
+        }
+    }
+
+    private fun startDirectUpdateInstall(
+        release: UpdateVersionHelper.ReleaseInfo,
+        onStatus: (String, Int) -> Unit,
+        onProgress: (Int, Boolean) -> Unit,
+        onBusyChanged: (Boolean) -> Unit,
+    ) {
+        if (isDownloadingUpdate) return
+        if (!updater.canInstallPackages()) {
+            onStatus("Allow 'Install unknown apps', then tap INSTALL again.", NEO_YELLOW)
+            updater.buildUnknownSourcesIntent()?.let { runCatching { startActivity(it) } }
+            return
+        }
+        isDownloadingUpdate = true
+        onBusyChanged(true)
+        onProgress(0, true)
+        onStatus("Downloading ${release.tagName} into cache...", NEO_CYAN)
+
+        updateJob = uiScope.launch {
+            val dl = updater.downloadUpdateApk(release) { got, total ->
+                uiScope.launch {
+                    val pct = if (total > 0L) ((got * 100L) / total).toInt().coerceIn(0, 100) else 0
+                    onProgress(pct, true)
+                    val text = "Downloading ${release.tagName}: ${UpdateVersionHelper.formatBytes(got)}" +
+                        (if (total > 0L) " / ${UpdateVersionHelper.formatBytes(total)} ($pct%)" else "")
+                    onStatus(text, NEO_CYAN)
+                }
+            }
+            isDownloadingUpdate = false
+            onBusyChanged(false)
+            dl.onSuccess { apkFile ->
+                onProgress(100, true)
+                onStatus("Verified! Opening installer… APK auto-deletes after update.", NEO_GREEN)
+                try {
+                    startActivity(updater.buildInstallIntent(apkFile))
+                } catch (e: Exception) {
+                    onStatus("Could not launch installer: ${e.message}", NEO_RED)
+                }
+            }.onFailure { err ->
+                onProgress(0, false)
+                onStatus(err.message ?: "Update download failed.", NEO_RED)
+            }
         }
     }
 
@@ -2158,6 +2284,7 @@ class MainActivity : Activity() {
                         installBtn.text = "INSTALL ${res.release.tagName}"
                         installBtn.visibility = View.VISIBLE
                         refreshSettingsUpdateBadge()
+                        renderUpdateBanner()
                     }
                     is UpdateCheckResult.UpToDate -> {
                         availableRelease = null
@@ -2166,6 +2293,7 @@ class MainActivity : Activity() {
                         updateStatusView.text = lastUpdateStatusText
                         installBtn.visibility = View.GONE
                         refreshSettingsUpdateBadge()
+                        renderUpdateBanner()
                     }
                     is UpdateCheckResult.AuthRequired -> {
                         lastUpdateStatusText = res.message
@@ -2184,52 +2312,22 @@ class MainActivity : Activity() {
 
         installBtn.setOnClickListener {
             val rel = availableRelease ?: return@setOnClickListener
-            if (isDownloadingUpdate) return@setOnClickListener
-            if (!updater.canInstallPackages()) {
-                updateStatusView.setTextColor(NEO_YELLOW)
-                updateStatusView.text = "Allow 'Install unknown apps' for Canon USB Print, then tap INSTALL again."
-                updater.buildUnknownSourcesIntent()?.let { runCatching { startActivity(it) } }
-                return@setOnClickListener
-            }
-            isDownloadingUpdate = true
-            installBtn.isEnabled = false
-            checkBtn.isEnabled = false
-            updateProg.visibility = View.VISIBLE
-            updateProg.progress = 0
-            updateStatusView.setTextColor(NEO_CYAN)
-            updateStatusView.text = "Downloading ${rel.tagName} into cache..."
-
-            updateJob = uiScope.launch {
-                val dl = updater.downloadUpdateApk(rel) { got, total ->
-                    uiScope.launch {
-                        val pct = if (total > 0L) ((got * 100L) / total).toInt().coerceIn(0, 100) else 0
-                        updateProg.progress = pct
-                        updateStatusView.text =
-                            "Downloading ${rel.tagName}: ${UpdateVersionHelper.formatBytes(got)}" +
-                                (if (total > 0L) " / ${UpdateVersionHelper.formatBytes(total)} ($pct%)" else "")
-                    }
-                }
-                isDownloadingUpdate = false
-                installBtn.isEnabled = true
-                checkBtn.isEnabled = true
-                refreshCacheLabel()
-                dl.onSuccess { apkFile ->
-                    updateProg.progress = 100
-                    updateStatusView.setTextColor(NEO_GREEN)
-                    updateStatusView.text =
-                        "Verified! Opening installer… APK auto-deletes from cache on next launch."
-                    try {
-                        startActivity(updater.buildInstallIntent(apkFile))
-                    } catch (e: Exception) {
-                        updateStatusView.setTextColor(NEO_RED)
-                        updateStatusView.text = "Could not launch installer: ${e.message}"
-                    }
-                }.onFailure { err ->
-                    updateProg.visibility = View.GONE
-                    updateStatusView.setTextColor(NEO_RED)
-                    updateStatusView.text = err.message ?: "Update download failed."
-                }
-            }
+            startDirectUpdateInstall(
+                release = rel,
+                onStatus = { msg, color ->
+                    updateStatusView.setTextColor(color)
+                    updateStatusView.text = msg
+                },
+                onProgress = { pct, visible ->
+                    updateProg.visibility = if (visible) View.VISIBLE else View.GONE
+                    updateProg.progress = pct
+                },
+                onBusyChanged = { busy ->
+                    installBtn.isEnabled = !busy
+                    checkBtn.isEnabled = !busy
+                    if (!busy) refreshCacheLabel()
+                },
+            )
         }
 
         clearCacheBtn.setOnClickListener {
@@ -2475,4 +2573,60 @@ class MainActivity : Activity() {
         makeText(text, 10.5f, NEO_MUTED, bold = true, mono = true).apply {
             setPadding(0, dp(10), 0, dp(4))
         }
+
+    /** Resolution-independent crisp Settings gear icon (API 19+ without vector-compat dependency). */
+    private class GearIconDrawable(private val tintColor: Int) : Drawable() {
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = tintColor }
+        private val holePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.TRANSPARENT
+            xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.CLEAR)
+        }
+
+        override fun draw(canvas: Canvas) {
+            val b = bounds
+            val size = minOf(b.width(), b.height()).toFloat()
+            if (size <= 0f) return
+            val cx = b.exactCenterX()
+            val cy = b.exactCenterY()
+            val outerR = size * 0.44f
+            val bodyR = size * 0.34f
+            val holeR = size * 0.16f
+            val toothW = size * 0.16f
+            val toothH = size * 0.22f
+
+            val saveCount = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                canvas.saveLayer(b.left.toFloat(), b.top.toFloat(), b.right.toFloat(), b.bottom.toFloat(), null)
+            } else {
+                @Suppress("DEPRECATION")
+                canvas.saveLayer(b.left.toFloat(), b.top.toFloat(), b.right.toFloat(), b.bottom.toFloat(), null, Canvas.ALL_SAVE_FLAG)
+            }
+            paint.color = tintColor
+            for (i in 0 until 8) {
+                canvas.save()
+                canvas.rotate(i * 45f, cx, cy)
+                canvas.drawRect(
+                    cx - toothW / 2f,
+                    cy - outerR,
+                    cx + toothW / 2f,
+                    cy - outerR + toothH,
+                    paint,
+                )
+                canvas.restore()
+            }
+            canvas.drawCircle(cx, cy, bodyR, paint)
+            canvas.drawCircle(cx, cy, holeR, holePaint)
+            canvas.restoreToCount(saveCount)
+        }
+
+        override fun setAlpha(alpha: Int) {
+            paint.alpha = alpha
+        }
+
+        override fun setColorFilter(colorFilter: ColorFilter?) {
+            paint.colorFilter = colorFilter
+        }
+
+        @Deprecated("Deprecated in Java")
+        override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+    }
 }
