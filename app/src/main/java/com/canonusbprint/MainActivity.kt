@@ -151,7 +151,7 @@ class MainActivity : Activity() {
     private var livePrintJobPageIndices: List<Int> = emptyList()
 
     // Dynamic UI references
-    private lateinit var headerUsbDot: TextView
+    private lateinit var headerUsbStatusView: TextView
     private lateinit var usbCard: LinearLayout
     private lateinit var settingsHeaderBtn: Button
     private lateinit var usbStatusDot: TextView
@@ -387,16 +387,14 @@ class MainActivity : Activity() {
                 }
             )
             titleCol.addView(titleRow)
-            titleCol.addView(
-                makeText("Standalone OTG • Share • Auto-Update", 10.2f, NEO_MUTED, mono = true)
-            )
-            addView(titleCol)
-
-            headerUsbDot = makeText("●", 13f, NEO_RED, bold = true).apply {
-                setPadding(dp(4), 0, dp(6), 0)
+            headerUsbStatusView = makeText("● Not Connected", 11f, NEO_RED, bold = true, mono = true).apply {
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(0, dp(2), 0, 0)
                 setOnClickListener { showDiagnosticsDialog() }
             }
-            addView(headerUsbDot)
+            titleCol.addView(headerUsbStatusView)
+            addView(titleCol)
 
             addView(
                 makeButton("DIAG", NEO_SURFACE_ALT, NEO_CYAN, NEO_CYAN) { showDiagnosticsDialog() }.apply {
@@ -957,14 +955,15 @@ class MainActivity : Activity() {
     }
 
     private fun renderUsbBanner(info: UsbPrinterInfo) {
-        val dotColor = when (info.status) {
-            UsbConnectionStatus.CONNECTED -> NEO_GREEN
-            UsbConnectionStatus.PERMISSION_REQUIRED -> NEO_YELLOW
-            UsbConnectionStatus.ERROR -> NEO_RED
-            UsbConnectionStatus.DISCONNECTED -> NEO_RED
+        val (dotColor, statusText) = when (info.status) {
+            UsbConnectionStatus.CONNECTED -> NEO_GREEN to "● Connected"
+            UsbConnectionStatus.PERMISSION_REQUIRED -> NEO_YELLOW to "● Tap ALLOW USB"
+            UsbConnectionStatus.ERROR -> NEO_RED to "● USB Error"
+            UsbConnectionStatus.DISCONNECTED -> NEO_RED to "● Not Connected"
         }
-        if (::headerUsbDot.isInitialized) {
-            headerUsbDot.setTextColor(dotColor)
+        if (::headerUsbStatusView.isInitialized) {
+            headerUsbStatusView.setTextColor(dotColor)
+            headerUsbStatusView.text = statusText
         }
 
         // Hide the entire Disconnected / OTG-check card when unplugged to keep the workspace clean!
