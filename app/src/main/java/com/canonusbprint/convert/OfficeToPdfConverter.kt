@@ -18,6 +18,7 @@ import android.text.Layout
 import android.text.StaticLayout
 import android.text.TextPaint
 import android.util.Xml
+import android.webkit.MimeTypeMap
 import com.canonusbprint.data.LoadedDocument
 import com.canonusbprint.data.PaperSize
 import kotlinx.coroutines.Dispatchers
@@ -45,13 +46,20 @@ class OfficeToPdfConverter(private val context: Context) {
         paperSize: PaperSize = PaperSize.A4,
         onStatus: (String) -> Unit = {},
     ): LoadedDocument = withContext(Dispatchers.IO) {
-        val displayName = resolveDisplayName(uri)
-        val ext = displayName.substringAfterLast('.', "").lowercase()
+        val rawName = resolveDisplayName(uri)
         val cacheWorkDir = File(context.cacheDir, "canon_print").apply { mkdirs() }
-        val inputFile = File(cacheWorkDir, "input_${System.currentTimeMillis()}.$ext")
+        val tempInput = File(cacheWorkDir, "input_${System.currentTimeMillis()}.bin")
         context.contentResolver.openInputStream(uri)?.use { input ->
-            FileOutputStream(inputFile).use { out -> input.copyTo(out) }
-        } ?: error("Could not read selected file.")
+            FileOutputStream(tempInput).use { out -> input.copyTo(out) }
+        } ?: error("Could not read selected or shared file. Try saving it locally and sharing again.")
+
+        val ext = resolveExtension(rawName, uri, tempInput)
+        val displayName = if (rawName.contains('.')) rawName else "$rawName.$ext"
+        val inputFile = File(cacheWorkDir, "input_${System.currentTimeMillis()}.$ext")
+        if (!tempInput.renameTo(inputFile)) {
+            tempInput.copyTo(inputFile, overwrite = true)
+            runCatching { tempInput.delete() }
+        }
 
         val notice: String?
         val finalPdf: File
@@ -121,17 +129,62 @@ class OfficeToPdfConverter(private val context: Context) {
     )
 
     private fun resolveDisplayName(uri: Uri): String {
-        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-            ?.use { cursor ->
-                if (cursor.moveToFirst()) {
-                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    if (idx >= 0) {
-                        val name = cursor.getString(idx)
-                        if (!name.isNullOrBlank()) return name
+        runCatching {
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+                ?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        if (idx >= 0) {
+                            val name = cursor.getString(idx)
+                            if (!name.isNullOrBlank()) return name
+                        }
                     }
                 }
+        }
+        val segment = uri.lastPathSegment?.substringAfterLast('/')
+        return if (!segment.isNullOrBlank()) segment else "shared_document"
+    }
+
+    /**
+     * Resolves true document extension even when WhatsApp / Google Drive shares a content:// URI
+     * with a missing filename extension or generic MIME type (application/octet-stream).
+     */
+    private fun resolveExtension(displayName: String, uri: Uri, file: File): String {
+        val fromName = displayName.substringAfterLast('.', "").lowercase(java.util.Locale.US)
+        if (fromName in setOf("pdf", "doc", "docx", "ppt", "pptx")) return fromName
+
+        val mime = runCatching { context.contentResolver.getType(uri) }.getOrNull()?.lowercase(java.util.Locale.US)
+        val fromMime = when (mime) {
+            "application/pdf" -> "pdf"
+            "application/msword" -> "doc"
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document" -> "docx"
+            "application/vnd.ms-powerpoint" -> "ppt"
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation" -> "pptx"
+            else -> mime?.let { MimeTypeMap.getSingleton().getExtensionFromMimeType(it) }?.lowercase(java.util.Locale.US)
+        }
+        if (fromMime in setOf("pdf", "doc", "docx", "ppt", "pptx")) return fromMime!!
+
+        // Magic-byte inspection fallback
+        return runCatching {
+            val head = ByteArray(8)
+            val n = file.inputStream().use { it.read(head) }
+            when {
+                n >= 4 && head[0] == '%'.code.toByte() && head[1] == 'P'.code.toByte() &&
+                    head[2] == 'D'.code.toByte() && head[3] == 'F'.code.toByte() -> "pdf"
+                n >= 2 && head[0] == 'P'.code.toByte() && head[1] == 'K'.code.toByte() -> {
+                    ZipFile(file).use { zip ->
+                        when {
+                            zip.getEntry("word/document.xml") != null -> "docx"
+                            zip.getEntry("ppt/presentation.xml") != null -> "pptx"
+                            else -> ""
+                        }
+                    }
+                }
+                n >= 4 && (head[0].toInt() and 0xFF) == 0xD0 && (head[1].toInt() and 0xFF) == 0xCF &&
+                    (head[2].toInt() and 0xFF) == 0x11 && (head[3].toInt() and 0xFF) == 0xE0 -> "doc"
+                else -> fromName
             }
-        return uri.lastPathSegment?.substringAfterLast('/') ?: "document.pdf"
+        }.getOrDefault(fromName)
     }
 
     private fun inspectPdf(file: File, fallbackPaper: PaperSize): PdfMeta {

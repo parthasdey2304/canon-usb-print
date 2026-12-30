@@ -1,10 +1,13 @@
 package com.canonusbprint
 
 import com.canonusbprint.data.DuplexBinding
+import com.canonusbprint.data.FlipDirection
 import com.canonusbprint.data.OutputLanguage
 import com.canonusbprint.data.PageOrientation
+import com.canonusbprint.data.PrintJobSettings
 import com.canonusbprint.data.PrintSideMode
 import com.canonusbprint.data.ResolvedOrientation
+import com.canonusbprint.data.buildSheetList
 import com.canonusbprint.data.resolveDuplexPlan
 import com.canonusbprint.pdl.PageRangeParser
 import com.canonusbprint.pdl.PclRasterEncoder
@@ -147,6 +150,106 @@ class DuplexAndPdlTest {
         // Mid-gray should produce mixed black/white dots rather than solid black or solid white
         val bitsOn = packed.sumOf { Integer.bitCount(it.toInt() and 0xFF) }
         assertTrue("Expected dithered pattern, got $bitsOn/16 black bits", bitsOn in 4..12)
+    }
+
+    @Test
+    fun customModeHorizontalAndVerticalBindingsMatchPhysicalFlip() {
+        val portHoriz = resolveDuplexPlan(
+            sideMode = PrintSideMode.CUSTOM,
+            requestedOrientation = PageOrientation.PORTRAIT,
+            pageWidth = 595,
+            pageHeight = 842,
+            evenPageFlip180 = false,
+            customDuplex = true,
+            customFlipDirection = FlipDirection.HORIZONTAL,
+        )
+        assertEquals(DuplexBinding.LONG_EDGE, portHoriz.binding)
+
+        val portVert = resolveDuplexPlan(
+            sideMode = PrintSideMode.CUSTOM,
+            requestedOrientation = PageOrientation.PORTRAIT,
+            pageWidth = 595,
+            pageHeight = 842,
+            evenPageFlip180 = false,
+            customDuplex = true,
+            customFlipDirection = FlipDirection.VERTICAL,
+        )
+        assertEquals(DuplexBinding.SHORT_EDGE, portVert.binding)
+
+        val landHoriz = resolveDuplexPlan(
+            sideMode = PrintSideMode.CUSTOM,
+            requestedOrientation = PageOrientation.LANDSCAPE,
+            pageWidth = 792,
+            pageHeight = 612,
+            evenPageFlip180 = false,
+            customDuplex = true,
+            customFlipDirection = FlipDirection.HORIZONTAL,
+        )
+        assertEquals(DuplexBinding.SHORT_EDGE, landHoriz.binding)
+
+        val landVert = resolveDuplexPlan(
+            sideMode = PrintSideMode.CUSTOM,
+            requestedOrientation = PageOrientation.LANDSCAPE,
+            pageWidth = 792,
+            pageHeight = 612,
+            evenPageFlip180 = false,
+            customDuplex = true,
+            customFlipDirection = FlipDirection.VERTICAL,
+        )
+        assertEquals(DuplexBinding.LONG_EDGE, landVert.binding)
+    }
+
+    @Test
+    fun customSingleSheetsDisableDuplex() {
+        val plan = resolveDuplexPlan(
+            sideMode = PrintSideMode.CUSTOM,
+            requestedOrientation = PageOrientation.AUTO,
+            pageWidth = 595,
+            pageHeight = 842,
+            evenPageFlip180 = true,
+            customDuplex = false,
+            customFlipDirection = FlipDirection.VERTICAL,
+        )
+        assertNull(plan.binding)
+        assertEquals("@PJL SET DUPLEX=OFF", plan.pjlDuplexLine)
+        assertFalse(plan.evenPageRotate180)
+    }
+
+    @Test
+    fun buildSheetListPairsDuplexAndSeparatesSingle() {
+        val duplex = buildSheetList(totalPages = 5, duplex = true)
+        assertEquals(3, duplex.size)
+        assertEquals(0, duplex[0].frontPageIndex)
+        assertEquals(1, duplex[0].backPageIndex)
+        assertEquals(4, duplex[2].frontPageIndex)
+        assertNull(duplex[2].backPageIndex)
+
+        val single = buildSheetList(totalPages = 5, duplex = false)
+        assertEquals(5, single.size)
+        assertTrue(single.all { !it.isDuplex && it.backPageIndex == null })
+    }
+
+    @Test
+    fun shouldRotatePage180HonorsPerPageCustomAndGlobalFailsafe() {
+        val plan = resolveDuplexPlan(
+            sideMode = PrintSideMode.CUSTOM,
+            requestedOrientation = PageOrientation.PORTRAIT,
+            pageWidth = 595,
+            pageHeight = 842,
+            evenPageFlip180 = true,
+            customDuplex = true,
+            customFlipDirection = FlipDirection.HORIZONTAL,
+        )
+        val s = PrintJobSettings(
+            sideMode = PrintSideMode.CUSTOM,
+            evenPageFlip180 = true,
+            customDuplex = true,
+            customRotatedPages180 = setOf(0, 1),
+        )
+        assertTrue("Front P1 manually flipped should rotate", s.shouldRotatePage180(0, 0, plan))
+        assertFalse("Back P2 global+custom XOR should cancel back to 0°", s.shouldRotatePage180(1, 1, plan))
+        assertFalse("Front P3 untouched should stay 0°", s.shouldRotatePage180(2, 2, plan))
+        assertTrue("Back P4 gets global even-page flip", s.shouldRotatePage180(3, 3, plan))
     }
 
     private fun decodePackBits(data: ByteArray): ByteArray {

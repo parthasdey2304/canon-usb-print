@@ -1,8 +1,17 @@
-# Canon USB Print (iR3225 / iR3235) — Standalone v2.0.0
+# Canon USB Print (iR3225 / iR3235) — Standalone v2.1.0
 
 Lightweight, offline-first **Android app (Kotlin + Pure Android Views, `minSdk 19` Android 4.4 KitKat → `targetSdk 35` Android 15/16)** for printing **PDF, Word (`.doc`/`.docx`), and PowerPoint (`.ppt`/`.pptx`)** directly to a **Canon imageRUNNER iR3225 / iR3235** (plus Xerox, HP, Brother, Epson, Ricoh, Kyocera, Konica Minolta, Sharp, Samsung, Lexmark) over **USB OTG** — **zero Canon Direct Connect app needed**, zero ads, zero cloud, rock-solid duplex orientation handling.
 
-## What's New in v2.0.0 (Universal Standalone Engine)
+## What's New in v2.1.0
+- **Three-Option Sides Selector (`SINGLE` | `DOUBLE` | `CUSTOM`):**
+  - **`CUSTOM` All-Pages Flip Studio:** Displays **all pages/sheets** below the controls with real rendered thumbnails (compact `RGB_565`). Toggle **`DUPLEX SHEETS`** vs **`SINGLE SHEETS`**, switch flip axis live between **`⇄ HORIZONTAL (Book Flip)`** and **`⇅ VERTICAL (Calendar Flip)`** (updating both the 3D flip axis AND PJL `LONGEDGE`/`SHORTEDGE` binding immediately!), swipe or tap any sheet to flip Front ↔ Back in 3D, and toggle **`↻ F 180°` / `↻ B 180°`** per individual page (applied visually AND inside PCL/PS output!).
+- **Animated Stack & Live Print Visualizer (`FlipSheetView.kt`):**
+  - **`▶ ANIMATE ALL`** plays the physical sequence right in Preview: **Single-Sided** slides each page off the stack to reveal the next; **Double-Sided / Custom** flips each sheet horizontally or vertically to inspect the Back before sliding it off for the next sheet.
+  - **Live Print Monitor:** When you tap **`PRINT NOW`**, a real-time dialog animates the exact pages/sheets being sent to the printer (Front → Flip → Back → Slide off stack), with live `KB sent`, binding readout, progress bar, and **`CANCEL PRINT`**.
+- **Android Share Sheet & "Open With" (`WhatsApp`, `Google Drive`, `Gmail`, `Files`):**
+  - Share any PDF, DOC, DOCX, PPT, or PPTX straight to **`Canon USB Print`** (`ACTION_SEND` + `ACTION_VIEW` with `content://`, `file://`, and `application/octet-stream` magic-byte detection!). Automatically displays the shared filename in the Document card ready to print.
+
+## Previous v2.0.0 Highlights (Universal Standalone Engine)
 - **Zero External App Dependency:** Works 100% standalone on any OTG-capable Android phone — fixes the `v1.0.0` issue where devices without Canon's Direct Connect app failed to detect or print.
 - **Android 4.4 KitKat (API 19) → Android 16 Support:** Removed Jetpack Compose/Material3 (`minSdk = 26`) in favor of pure programmatic Android `View`/`Canvas` Neo-Brutalist UI with legacy `mipmap-*/ic_launcher.png` icons (`mdpi`–`xxxhdpi`), `StaticLayout` API 19–22 compat, and guarded `UsbDevice` API 21+ calls.
 - **Real-Time USB Detection Across All OEM ROMs:**

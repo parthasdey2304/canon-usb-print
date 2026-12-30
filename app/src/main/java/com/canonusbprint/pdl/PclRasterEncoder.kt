@@ -161,7 +161,13 @@ object PclRasterEncoder {
                         val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
                         Canvas(bmp).drawColor(Color.WHITE)
                         page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                        bmp
+                        val compact = bmp.copy(Bitmap.Config.RGB_565, false)
+                        if (compact != null) {
+                            bmp.recycle()
+                            compact
+                        } else {
+                            bmp
+                        }
                     }
                 }
             }
@@ -178,6 +184,7 @@ object PclRasterEncoder {
         settings: PrintJobSettings,
         jobName: String,
         output: OutputStream,
+        onPageEvent: ((jobIdx: Int, pdfPageIdx: Int, isBackSide: Boolean, rotated180: Boolean) -> Unit)? = null,
         onPageProgress: (current: Int, total: Int, status: String) -> Unit,
     ) {
         val ctx = currentCoroutineContext()
@@ -198,10 +205,13 @@ object PclRasterEncoder {
                 pageWidth = settings.paperSize.widthPts,
                 pageHeight = settings.paperSize.heightPts,
                 evenPageFlip180 = false,
+                customDuplex = settings.customDuplex,
+                customFlipDirection = settings.customFlipDirection,
             )
             output.write(
                 buildPjlHeader(plan, settings.copies, settings.dpi, OutputLanguage.RAW_PDF, jobName)
             )
+            onPageEvent?.invoke(0, pageIndices.first(), false, false)
             onPageProgress(0, 1, "Streaming raw PDF (KitKat mode)...")
             pdfFile.inputStream().use { input ->
                 val buf = ByteArray(4 * 1024)
@@ -230,6 +240,8 @@ object PclRasterEncoder {
                     pageWidth = firstW,
                     pageHeight = firstH,
                     evenPageFlip180 = settings.evenPageFlip180,
+                    customDuplex = settings.customDuplex,
+                    customFlipDirection = settings.customFlipDirection,
                 )
 
                 // Always emit strict PJL job wrapper
@@ -245,6 +257,7 @@ object PclRasterEncoder {
 
                 when (settings.outputLanguage) {
                     OutputLanguage.RAW_PDF -> {
+                        onPageEvent?.invoke(0, pageIndices.first(), false, false)
                         onPageProgress(0, 1, "Streaming raw PDF to printer...")
                         ctx.ensureActive()
                         pdfFile.inputStream().use { input ->
@@ -263,12 +276,15 @@ object PclRasterEncoder {
                         writePostScriptHeader(output, plan, settings.paperSize, settings.dpi)
                         pageIndices.forEachIndexed { jobIdx, pdfIdx ->
                             ctx.ensureActive()
-                            val rotate180 = plan.evenPageRotate180 && (jobIdx % 2 == 1)
+                            val isBack = plan.binding != null && (jobIdx % 2 == 1)
+                            val rotate180 = settings.shouldRotatePage180(pdfIdx, jobIdx, plan)
+                            onPageEvent?.invoke(jobIdx, pdfIdx, isBack, rotate180)
                             onPageProgress(
                                 jobIdx + 1,
                                 pageIndices.size,
                                 "Encoding PS page ${jobIdx + 1}/${pageIndices.size}" +
-                                    if (rotate180) " (180° flip)" else "",
+                                    (if (isBack) " [Back]" else " [Front]") +
+                                    (if (rotate180) " (180° flip)" else ""),
                             )
                             val bmp = renderPageForPrint(
                                 renderer = renderer,
@@ -300,12 +316,15 @@ object PclRasterEncoder {
                         writePclDocumentHeader(output, plan, settings.paperSize, settings.dpi, settings.copies)
                         pageIndices.forEachIndexed { jobIdx, pdfIdx ->
                             ctx.ensureActive()
-                            val rotate180 = plan.evenPageRotate180 && (jobIdx % 2 == 1)
+                            val isBack = plan.binding != null && (jobIdx % 2 == 1)
+                            val rotate180 = settings.shouldRotatePage180(pdfIdx, jobIdx, plan)
+                            onPageEvent?.invoke(jobIdx, pdfIdx, isBack, rotate180)
                             onPageProgress(
                                 jobIdx + 1,
                                 pageIndices.size,
                                 "Encoding page ${jobIdx + 1}/${pageIndices.size}" +
-                                    if (rotate180) " (180° flip)" else "",
+                                    (if (isBack) " [Back]" else " [Front]") +
+                                    (if (rotate180) " (180° flip)" else ""),
                             )
                             val bmp = renderPageForPrint(
                                 renderer = renderer,

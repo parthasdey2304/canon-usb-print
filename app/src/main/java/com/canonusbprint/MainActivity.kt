@@ -32,6 +32,7 @@ import android.widget.TextView
 import android.widget.Toast
 import com.canonusbprint.convert.OfficeToPdfConverter
 import com.canonusbprint.data.DitherMode
+import com.canonusbprint.data.FlipDirection
 import com.canonusbprint.data.LoadedDocument
 import com.canonusbprint.data.OutputLanguage
 import com.canonusbprint.data.PageOrientation
@@ -39,13 +40,16 @@ import com.canonusbprint.data.PaperSize
 import com.canonusbprint.data.PrintJobSettings
 import com.canonusbprint.data.PrintProgress
 import com.canonusbprint.data.PrintSideMode
+import com.canonusbprint.data.ResolvedDuplexPlan
+import com.canonusbprint.data.SheetPreview
 import com.canonusbprint.data.UsbConnectionStatus
 import com.canonusbprint.data.UsbDeviceSnapshot
 import com.canonusbprint.data.UsbPrinterInfo
+import com.canonusbprint.data.buildSheetList
 import com.canonusbprint.data.resolveDuplexPlan
 import com.canonusbprint.pdl.PageRangeParser
 import com.canonusbprint.pdl.PclRasterEncoder
-import com.canonusbprint.ui.DuplexDiagramView
+import com.canonusbprint.ui.FlipSheetView
 import com.canonusbprint.usb.UsbPrinterManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -53,6 +57,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -60,15 +65,22 @@ import java.io.FileOutputStream
 import java.util.Locale
 
 /**
- * Pure programmatic Android Activity (zero Compose/Material3/AppCompat dependency)
- * so Canon USB Print v2.0.0 installs and runs smoothly from Android 4.4 KitKat (API 19)
- * through Android 15/16 (API 35/36) with zero external Canon companion app required.
+ * Pure programmatic Android Activity (API 19 Android 4.4 KitKat -> API 35/36 Android 15/16).
+ * v2.1.0 adds:
+ *  - Three-option Sides selector: SINGLE-SIDED | DOUBLE-SIDED | CUSTOM
+ *  - CUSTOM mode showing ALL physical sheets below with interactive swipe/tap 3D flip,
+ *    Horizontal (Book) vs Vertical (Calendar) flip axis toggle, and per-page 180° flip override
+ *  - Auto-play stack/flip preview animation (Single: slide off; Duplex: flip then slide off)
+ *  - Live on-screen Print Visualizer animating the actual sheets while streaming to the printer
+ *  - Android Share Sheet (ACTION_SEND) & Open With (ACTION_VIEW) for WhatsApp, Google Drive, etc.
  */
 class MainActivity : Activity() {
 
     companion object {
         private const val REQ_OPEN_DOCUMENT = 1001
         private const val REQ_EXPORT_PRN = 1002
+        private const val MAX_CUSTOM_THUMBS = 32
+        private const val MAX_CUSTOM_SHEET_CARDS = 60
 
         private val NEO_BG = Color.parseColor("#0D0F12")
         private val NEO_SURFACE = Color.parseColor("#161A20")
@@ -90,19 +102,38 @@ class MainActivity : Activity() {
     private var document: LoadedDocument? = null
     private var settings = PrintJobSettings()
     private var progress = PrintProgress()
-    private var previewPairIndex = 0
+    private var previewSheetIndex = 0
     private var bannerMessage: String? = null
     private var bannerIsError = false
     private var isConverting = false
     private var activeJob: Job? = null
+    private var previewAnimJob: Job? = null
     private var thumbJob: Job? = null
-    private var frontThumb: Bitmap? = null
-    private var backThumb: Bitmap? = null
+    private var showAllCustomSheets = false
+
+    // Bounded RGB_565 thumbnail cache keyed by 0-based PDF page index (safe for low-RAM KitKat phones)
+    private val thumbCache = LinkedHashMap<Int, Bitmap>()
+    private val customSheetViews = ArrayList<FlipSheetView>()
+    private val customSheetPairs = ArrayList<SheetPreview>()
+
     private var latestPrinter = UsbPrinterInfo()
     private var latestDevices: List<UsbDeviceSnapshot> = emptyList()
     private var latestLogs: List<String> = emptyList()
     private var diagnosticsDialog: AlertDialog? = null
     private var diagnosticsRefreshFn: (() -> Unit)? = null
+
+    // Live print visualizer dialog state
+    private var livePrintDialog: AlertDialog? = null
+    private var livePrintSheetView: FlipSheetView? = null
+    private var livePrintPhaseView: TextView? = null
+    private var livePrintMetaView: TextView? = null
+    private var livePrintProgressBar: ProgressBar? = null
+    private var livePrintActionBtn: Button? = null
+    private var livePrintLastSheetIdx = -1
+    private var livePrintCurrentPlan: ResolvedDuplexPlan? = null
+    private var livePrintTotalPages = 0
+    private var livePrintTotalSheets = 0
+    private var livePrintJobPageIndices: List<Int> = emptyList()
 
     // Dynamic UI references
     private lateinit var usbCard: LinearLayout
@@ -116,13 +147,23 @@ class MainActivity : Activity() {
     private lateinit var bannerTextView: TextView
     private lateinit var fileInfoView: TextView
     private lateinit var convertingBar: ProgressBar
-    private lateinit var duplexDiagram: DuplexDiagramView
+    private lateinit var flipSheetPreview: FlipSheetView
     private lateinit var pairLabelView: TextView
     private lateinit var prevPairBtn: Button
     private lateinit var nextPairBtn: Button
+    private lateinit var flipNowBtn: Button
+    private lateinit var animateAllBtn: Button
     private lateinit var pjlChipView: TextView
     private lateinit var singleBtn: Button
     private lateinit var duplexBtn: Button
+    private lateinit var customBtn: Button
+    private lateinit var customPanel: LinearLayout
+    private lateinit var customDuplexBtn: Button
+    private lateinit var customSingleBtn: Button
+    private lateinit var customHorizBtn: Button
+    private lateinit var customVertBtn: Button
+    private lateinit var customSummaryView: TextView
+    private lateinit var customSheetsContainer: LinearLayout
     private lateinit var orientAutoBtn: Button
     private lateinit var orientPortBtn: Button
     private lateinit var orientLandBtn: Button
@@ -147,7 +188,7 @@ class MainActivity : Activity() {
 
         setContentView(buildRootView())
         usbManager.register()
-        usbManager.handleIntent(intent)
+        handleIncomingIntent(intent)
 
         uiScope.launch {
             usbManager.printerInfo.collectLatest { info ->
@@ -186,18 +227,60 @@ class MainActivity : Activity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        usbManager.handleIntent(intent)
+        handleIncomingIntent(intent)
     }
 
     override fun onDestroy() {
+        previewAnimJob?.cancel()
         activeJob?.cancel()
         thumbJob?.cancel()
-        recycleThumbs()
+        recycleThumbCache()
         diagnosticsDialog?.dismiss()
+        livePrintDialog?.dismiss()
         usbManager.close()
         uiScope.cancel()
         super.onDestroy()
     }
+
+    /** Handles USB attach intents plus Android Share (ACTION_SEND) and Open With (ACTION_VIEW). */
+    private fun handleIncomingIntent(intent: Intent?) {
+        if (intent == null) return
+        when (intent.action) {
+            android.hardware.usb.UsbManager.ACTION_USB_DEVICE_ATTACHED -> {
+                usbManager.handleIntent(intent)
+            }
+            Intent.ACTION_SEND -> {
+                val uri = extractSharedUri(intent)
+                if (uri != null) {
+                    // Clear action so resuming/rotating won't re-ingest the same shared file
+                    setIntent(Intent(Intent.ACTION_MAIN))
+                    handleFileSelected(uri, sourceTag = "Shared")
+                } else {
+                    showBanner("Received share intent without a readable file URI.", isError = true)
+                }
+            }
+            Intent.ACTION_VIEW -> {
+                val uri = intent.data ?: extractClipUri(intent)
+                if (uri != null) {
+                    setIntent(Intent(Intent.ACTION_MAIN))
+                    handleFileSelected(uri, sourceTag = "Opened")
+                }
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun extractSharedUri(intent: Intent): Uri? {
+        val streamUri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+        } else {
+            intent.getParcelableExtra(Intent.EXTRA_STREAM)
+        }
+        return streamUri ?: extractClipUri(intent) ?: intent.data
+    }
+
+    private fun extractClipUri(intent: Intent): Uri? =
+        intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
 
     // ─────────────────────────── UI CONSTRUCTION ───────────────────────────
 
@@ -211,10 +294,8 @@ class MainActivity : Activity() {
             )
         }
 
-        // Fixed top app bar
         outer.addView(buildHeaderBar())
 
-        // Scrollable content area
         val scroll = ScrollView(this).apply {
             isFillViewport = false
             layoutParams = LinearLayout.LayoutParams(
@@ -236,8 +317,6 @@ class MainActivity : Activity() {
 
         scroll.addView(content)
         outer.addView(scroll)
-
-        // Sticky bottom Print bar
         outer.addView(buildPrintFooterBar())
         return outer
     }
@@ -257,11 +336,9 @@ class MainActivity : Activity() {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
             }
+            titleRow.addView(makeText("CANON USB PRINT", 16f, NEO_WHITE, bold = true))
             titleRow.addView(
-                makeText("CANON USB PRINT", 16f, NEO_WHITE, bold = true)
-            )
-            titleRow.addView(
-                makeText(" v2.0 ", 10f, NEO_BLACK, bold = true, mono = true).apply {
+                makeText(" v2.1 ", 10f, NEO_BLACK, bold = true, mono = true).apply {
                     background = flatBox(NEO_YELLOW, NEO_BLACK, 1)
                     setPadding(dp(4), dp(1), dp(4), dp(1))
                     layoutParams = LinearLayout.LayoutParams(
@@ -272,7 +349,7 @@ class MainActivity : Activity() {
             )
             titleCol.addView(titleRow)
             titleCol.addView(
-                makeText("Standalone OTG • KitKat (API 19) → Android 16", 10.5f, NEO_MUTED, mono = true)
+                makeText("Standalone OTG • Share Ready • API 19 → 36", 10.2f, NEO_MUTED, mono = true)
             )
             addView(titleCol)
 
@@ -385,7 +462,7 @@ class MainActivity : Activity() {
 
     private fun buildFileCard(): View {
         val card = neoCard(NEO_SURFACE, NEO_BORDER)
-        card.addView(makeText("1. DOCUMENT", 11f, NEO_YELLOW, bold = true, mono = true))
+        card.addView(makeText("1. DOCUMENT (OR SHARE FROM WHATSAPP / DRIVE)", 10.5f, NEO_YELLOW, bold = true, mono = true))
         card.addView(
             makeButton("SELECT FILE (PDF / DOC / DOCX / PPT / PPTX)", NEO_YELLOW, NEO_BLACK, NEO_BLACK) {
                 launchFilePicker()
@@ -405,7 +482,7 @@ class MainActivity : Activity() {
             ).apply { topMargin = dp(8) }
         }
         card.addView(convertingBar)
-        fileInfoView = makeText("No file selected. 100% offline conversion & streaming.", 12f, NEO_MUTED, mono = true).apply {
+        fileInfoView = makeText("No file selected. Tap above or Share any PDF/Word/PPT to Canon USB Print.", 11.5f, NEO_MUTED, mono = true).apply {
             setPadding(0, dp(8), 0, 0)
         }
         card.addView(fileInfoView)
@@ -419,28 +496,28 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
         }
         hdr.addView(
-            makeText("2. DUPLEX PREVIEW", 11f, NEO_YELLOW, bold = true, mono = true).apply {
+            makeText("2. INTERACTIVE FLIP PREVIEW", 10.5f, NEO_YELLOW, bold = true, mono = true).apply {
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             }
         )
         prevPairBtn = makeButton("◀", NEO_SURFACE_ALT, NEO_WHITE, NEO_BORDER) {
-            if (previewPairIndex > 0) {
-                previewPairIndex--
-                refreshPreviewThumbnails()
+            stopPreviewAnimation()
+            if (previewSheetIndex > 0) {
+                previewSheetIndex--
                 renderPreview()
             }
         }.apply {
             setPadding(dp(8), dp(2), dp(8), dp(2))
             layoutParams = LinearLayout.LayoutParams(dp(36), dp(30)).apply { rightMargin = dp(4) }
         }
-        pairLabelView = makeText("Sheet 1", 10.5f, NEO_MUTED, mono = true).apply {
+        pairLabelView = makeText("Sheet 1/1", 10.5f, NEO_MUTED, mono = true).apply {
             setPadding(dp(4), 0, dp(4), 0)
         }
         nextPairBtn = makeButton("▶", NEO_SURFACE_ALT, NEO_WHITE, NEO_BORDER) {
-            val totalPairs = maxPairCount()
-            if (previewPairIndex < totalPairs - 1) {
-                previewPairIndex++
-                refreshPreviewThumbnails()
+            stopPreviewAnimation()
+            val sheets = currentSheetList()
+            if (previewSheetIndex < sheets.size - 1) {
+                previewSheetIndex++
                 renderPreview()
             }
         }.apply {
@@ -452,22 +529,51 @@ class MainActivity : Activity() {
         hdr.addView(nextPairBtn)
         card.addView(hdr)
 
-        duplexDiagram = DuplexDiagramView(this).apply {
+        flipSheetPreview = FlipSheetView(this).apply {
+            customDesiredHeightDp = 192f
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(150),
+                ViewGroup.LayoutParams.WRAP_CONTENT,
             ).apply { topMargin = dp(6) }
         }
-        card.addView(duplexDiagram)
+        card.addView(flipSheetPreview)
 
-        pjlChipView = makeText("", 11f, NEO_CYAN, bold = true, mono = true).apply {
+        val previewActions = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(6) }
+        }
+        flipNowBtn = makeButton("FLIP SHEET", NEO_SURFACE_ALT, NEO_CYAN, NEO_CYAN) {
+            stopPreviewAnimation()
+            flipSheetPreview.toggleFlipAnimated()
+        }.apply {
+            layoutParams = weightBtnParams(rightMarginDp = 6)
+            textSize = 11f
+        }
+        animateAllBtn = makeButton("▶ ANIMATE ALL", NEO_SURFACE_ALT, NEO_GREEN, NEO_GREEN) {
+            if (previewAnimJob != null) {
+                stopPreviewAnimation()
+            } else {
+                startPreviewAnimation()
+            }
+        }.apply {
+            layoutParams = weightBtnParams(rightMarginDp = 0)
+            textSize = 11f
+        }
+        previewActions.addView(flipNowBtn)
+        previewActions.addView(animateAllBtn)
+        card.addView(previewActions)
+
+        pjlChipView = makeText("", 10.5f, NEO_CYAN, bold = true, mono = true).apply {
             background = flatBox(NEO_BG, NEO_CYAN, 1)
             setPadding(dp(8), dp(6), dp(8), dp(6))
             gravity = Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = dp(6) }
+            ).apply { topMargin = dp(8) }
         }
         card.addView(pjlChipView)
         return card
@@ -477,27 +583,34 @@ class MainActivity : Activity() {
         val card = neoCard(NEO_SURFACE, NEO_BORDER)
         card.addView(makeText("3. PRINT & DUPLEX CONTROLS", 11f, NEO_YELLOW, bold = true, mono = true))
 
-        // Side mode
+        // Three-option Sides selector: SINGLE-SIDED | DOUBLE-SIDED | CUSTOM
         card.addView(sectionLabel("Sides"))
         val sideRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        singleBtn = makeButton("SINGLE-SIDED", NEO_SURFACE_ALT, NEO_WHITE, NEO_BORDER) {
+        singleBtn = makeButton("SINGLE", NEO_SURFACE_ALT, NEO_WHITE, NEO_BORDER) {
+            stopPreviewAnimation()
             settings = settings.copy(sideMode = PrintSideMode.SINGLE_SIDED)
-            previewPairIndex = 0
-            refreshPreviewThumbnails()
+            previewSheetIndex = 0
             renderAll()
-        }.apply { layoutParams = weightBtnParams(rightMarginDp = 6) }
-        duplexBtn = makeButton("DOUBLE-SIDED", NEO_YELLOW, NEO_BLACK, NEO_BLACK) {
+        }.apply { layoutParams = weightBtnParams(rightMarginDp = 5) }
+        duplexBtn = makeButton("DOUBLE", NEO_YELLOW, NEO_BLACK, NEO_BLACK) {
+            stopPreviewAnimation()
             settings = settings.copy(sideMode = PrintSideMode.DOUBLE_SIDED)
-            previewPairIndex = 0
-            refreshPreviewThumbnails()
+            previewSheetIndex = 0
+            renderAll()
+        }.apply { layoutParams = weightBtnParams(rightMarginDp = 5) }
+        customBtn = makeButton("CUSTOM", NEO_SURFACE_ALT, NEO_WHITE, NEO_BORDER) {
+            stopPreviewAnimation()
+            settings = settings.copy(sideMode = PrintSideMode.CUSTOM)
+            previewSheetIndex = 0
             renderAll()
         }.apply { layoutParams = weightBtnParams(rightMarginDp = 0) }
         sideRow.addView(singleBtn)
         sideRow.addView(duplexBtn)
+        sideRow.addView(customBtn)
         card.addView(sideRow)
 
         // Orientation
-        card.addView(sectionLabel("Orientation (Auto sets SHORTEDGE on Landscape, LONGEDGE on Portrait)"))
+        card.addView(sectionLabel("Orientation (Auto sets Book Flip binding cleanly)"))
         val orientRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         orientAutoBtn = makeButton("AUTO", NEO_YELLOW, NEO_BLACK, NEO_BLACK) {
             settings = settings.copy(orientation = PageOrientation.AUTO)
@@ -608,16 +721,76 @@ class MainActivity : Activity() {
             setOnCheckedChangeListener { _: CompoundButton, checked: Boolean ->
                 settings = settings.copy(evenPageFlip180 = checked)
                 renderPreview()
+                if (settings.sideMode == PrintSideMode.CUSTOM) rebuildCustomSheetsList()
             }
         }
         card.addView(flip180Switch)
         card.addView(
             makeText(
-                "Use if back pages ever print upside-down on older iR3225/iR3235 firmware.",
+                "Use if back pages print upside-down on older iR3225/iR3235 firmware.",
                 10.5f,
                 NEO_MUTED,
             ).apply { setPadding(0, dp(2), 0, 0) }
         )
+
+        // Dedicated CUSTOM Mode Panel showing ALL pages below with swipe-to-flip & axis toggle
+        customPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            background = flatBox(NEO_BG, NEO_CYAN, 2)
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(12) }
+        }
+        customPanel.addView(makeText("CUSTOM ALL-PAGES FLIP STUDIO", 11f, NEO_CYAN, bold = true, mono = true))
+        customPanel.addView(
+            makeText(
+                "Swipe or tap any sheet below to flip Front ↔ Back. Change flip axis or rotate individual pages 180° to verify every sheet before printing.",
+                10.5f,
+                NEO_MUTED,
+            ).apply { setPadding(0, dp(2), 0, dp(6)) }
+        )
+
+        val customLayoutRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        customDuplexBtn = makeButton("DUPLEX SHEETS", NEO_YELLOW, NEO_BLACK, NEO_BLACK) {
+            settings = settings.copy(customDuplex = true)
+            previewSheetIndex = 0
+            renderAll()
+        }.apply { layoutParams = weightBtnParams(rightMarginDp = 6); textSize = 10.5f }
+        customSingleBtn = makeButton("SINGLE SHEETS", NEO_SURFACE_ALT, NEO_WHITE, NEO_BORDER) {
+            settings = settings.copy(customDuplex = false)
+            previewSheetIndex = 0
+            renderAll()
+        }.apply { layoutParams = weightBtnParams(rightMarginDp = 0); textSize = 10.5f }
+        customLayoutRow.addView(customDuplexBtn)
+        customLayoutRow.addView(customSingleBtn)
+        customPanel.addView(customLayoutRow)
+
+        customPanel.addView(sectionLabel("Flip Direction (updates 3D flip axis & PJL binding live)"))
+        val axisRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        customHorizBtn = makeButton("⇄ HORIZONTAL (BOOK)", NEO_YELLOW, NEO_BLACK, NEO_BLACK) {
+            settings = settings.copy(customFlipDirection = FlipDirection.HORIZONTAL)
+            renderAll()
+        }.apply { layoutParams = weightBtnParams(rightMarginDp = 6); textSize = 10.5f }
+        customVertBtn = makeButton("⇅ VERTICAL (CALENDAR)", NEO_SURFACE_ALT, NEO_WHITE, NEO_BORDER) {
+            settings = settings.copy(customFlipDirection = FlipDirection.VERTICAL)
+            renderAll()
+        }.apply { layoutParams = weightBtnParams(rightMarginDp = 0); textSize = 10.5f }
+        axisRow.addView(customHorizBtn)
+        axisRow.addView(customVertBtn)
+        customPanel.addView(axisRow)
+
+        customSummaryView = makeText("", 10.5f, NEO_GREEN, mono = true).apply {
+            setPadding(0, dp(8), 0, dp(6))
+        }
+        customPanel.addView(customSummaryView)
+
+        customSheetsContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        customPanel.addView(customSheetsContainer)
+
+        card.addView(customPanel)
         return card
     }
 
@@ -664,12 +837,33 @@ class MainActivity : Activity() {
 
     // ─────────────────────────── RENDERING HELPERS ───────────────────────────
 
+    private fun currentPlan(): ResolvedDuplexPlan {
+        val doc = document
+        val w = doc?.firstPageWidth ?: settings.paperSize.widthPts
+        val h = doc?.firstPageHeight ?: settings.paperSize.heightPts
+        return resolveDuplexPlan(
+            sideMode = settings.sideMode,
+            requestedOrientation = settings.orientation,
+            pageWidth = w,
+            pageHeight = h,
+            evenPageFlip180 = settings.evenPageFlip180,
+            customDuplex = settings.customDuplex,
+            customFlipDirection = settings.customFlipDirection,
+        )
+    }
+
+    private fun currentSheetList(): List<SheetPreview> {
+        val pages = document?.pageCount ?: 4
+        return buildSheetList(pages, settings.isEffectiveDuplex)
+    }
+
     private fun renderAll() {
         renderUsbBanner(latestPrinter)
         renderBanner()
         renderFileCard()
         renderToggleStates()
         renderPreview()
+        renderCustomPanel()
         renderPrintFooter()
     }
 
@@ -722,7 +916,7 @@ class MainActivity : Activity() {
         convertingBar.visibility = if (isConverting) View.VISIBLE else View.GONE
         val doc = document
         fileInfoView.text = if (doc == null) {
-            "No file selected. 100% offline conversion & streaming."
+            "No file selected. Tap above or Share any PDF/Word/PPT to Canon USB Print."
         } else {
             val orientTag = if (doc.firstPageWidth > doc.firstPageHeight) "Landscape" else "Portrait"
             "${doc.displayName} • ${doc.sourceExtension.uppercase(Locale.US)} • " +
@@ -733,36 +927,218 @@ class MainActivity : Activity() {
     private fun renderToggleStates() {
         styleSegment(singleBtn, settings.sideMode == PrintSideMode.SINGLE_SIDED)
         styleSegment(duplexBtn, settings.sideMode == PrintSideMode.DOUBLE_SIDED)
+        styleSegment(customBtn, settings.sideMode == PrintSideMode.CUSTOM)
         styleSegment(orientAutoBtn, settings.orientation == PageOrientation.AUTO)
         styleSegment(orientPortBtn, settings.orientation == PageOrientation.PORTRAIT)
         styleSegment(orientLandBtn, settings.orientation == PageOrientation.LANDSCAPE)
         styleSegment(ditherThreshBtn, settings.ditherMode == DitherMode.THRESHOLD)
         styleSegment(ditherFsBtn, settings.ditherMode == DitherMode.FLOYD_STEINBERG)
+        styleSegment(customDuplexBtn, settings.customDuplex)
+        styleSegment(customSingleBtn, !settings.customDuplex)
+        styleSegment(customHorizBtn, settings.customFlipDirection == FlipDirection.HORIZONTAL)
+        styleSegment(customVertBtn, settings.customFlipDirection == FlipDirection.VERTICAL)
         copiesValueView.text = settings.copies.toString()
-        flip180Switch.isEnabled = settings.sideMode == PrintSideMode.DOUBLE_SIDED
+        flip180Switch.isEnabled = settings.isEffectiveDuplex
         flip180Switch.alpha = if (flip180Switch.isEnabled) 1f else 0.45f
     }
 
     private fun renderPreview() {
-        val doc = document
-        val w = doc?.firstPageWidth ?: settings.paperSize.widthPts
-        val h = doc?.firstPageHeight ?: settings.paperSize.heightPts
-        val plan = resolveDuplexPlan(settings.sideMode, settings.orientation, w, h, settings.evenPageFlip180)
-        val totalPages = doc?.pageCount ?: 2
-        val isDuplex = settings.sideMode == PrintSideMode.DOUBLE_SIDED
-        val frontNum = if (isDuplex) (previewPairIndex * 2) + 1 else previewPairIndex + 1
-        val backNum = if (isDuplex && frontNum + 1 <= totalPages) frontNum + 1 else null
+        val plan = currentPlan()
+        val sheets = currentSheetList()
+        if (previewSheetIndex >= sheets.size) previewSheetIndex = (sheets.size - 1).coerceAtLeast(0)
+        val sheet = sheets.getOrNull(previewSheetIndex)
+            ?: SheetPreview(1, 0, if (settings.isEffectiveDuplex) 1 else null, settings.isEffectiveDuplex)
 
-        duplexDiagram.update(plan, frontNum, backNum, frontThumb, backThumb)
-        pairLabelView.text = "Sheet ${previewPairIndex + 1}/${maxPairCount()}"
-        prevPairBtn.isEnabled = previewPairIndex > 0
-        nextPairBtn.isEnabled = previewPairIndex < maxPairCount() - 1
+        val frontRot = settings.shouldRotatePage180(sheet.frontPageIndex, sheet.frontPageIndex, plan)
+        val backRot = sheet.backPageIndex?.let { settings.shouldRotatePage180(it, it, plan) } ?: false
+
+        flipSheetPreview.bind(
+            frontLabel = if (sheet.isDuplex) "FRONT • P${sheet.frontPageIndex + 1}" else "PAGE ${sheet.frontPageIndex + 1}",
+            backLabel = sheet.backPageIndex?.let { "BACK • P${it + 1}" } ?: "BLANK",
+            frontThumb = thumbCache[sheet.frontPageIndex],
+            backThumb = sheet.backPageIndex?.let { thumbCache[it] },
+            hasBackPage = sheet.backPageIndex != null,
+            isDuplexSheet = sheet.isDuplex,
+            orientation = plan.orientation,
+            flipDirection = plan.flipDirection,
+            frontRotate180 = frontRot,
+            backRotate180 = backRot,
+            showBack = false,
+        )
+
+        pairLabelView.text = "Sheet ${sheet.sheetNumber}/${sheets.size.coerceAtLeast(1)}"
+        prevPairBtn.isEnabled = previewSheetIndex > 0
+        nextPairBtn.isEnabled = previewSheetIndex < sheets.size - 1
+        flipNowBtn.isEnabled = sheet.isDuplex
+        flipNowBtn.alpha = if (sheet.isDuplex) 1f else 0.4f
+        flipNowBtn.text = if (plan.flipDirection == FlipDirection.VERTICAL) "⇅ FLIP SHEET" else "⇄ FLIP SHEET"
+        animateAllBtn.text = if (previewAnimJob != null) "■ STOP" else "▶ ANIMATE ALL"
+
         pjlChipView.text = buildString {
             append(plan.pjlDuplexLine)
             plan.pjlBindingLine?.let { append(" • ").append(it) }
+            if (sheet.isDuplex) append(" • ").append(plan.flipDirection.shortLabel)
             append(" • ").append(settings.outputLanguage.pjlLanguage)
             append(" • ").append(settings.dpi).append(" DPI")
         }
+    }
+
+    private fun renderCustomPanel() {
+        val visible = settings.sideMode == PrintSideMode.CUSTOM
+        customPanel.visibility = if (visible) View.VISIBLE else View.GONE
+        if (!visible) return
+        rebuildCustomSheetsList()
+    }
+
+    private fun rebuildCustomSheetsList() {
+        customSheetsContainer.removeAllViews()
+        customSheetViews.clear()
+        customSheetPairs.clear()
+
+        val doc = document
+        if (doc == null) {
+            customSummaryView.text = "Select or share a PDF/Word/PPT above to inspect & flip all sheets here."
+            return
+        }
+
+        val plan = currentPlan()
+        val sheets = buildSheetList(doc.pageCount, settings.customDuplex)
+        val displayCount = if (showAllCustomSheets) sheets.size else minOf(sheets.size, MAX_CUSTOM_SHEET_CARDS)
+        val customRotCount = settings.customRotatedPages180.size
+
+        customSummaryView.text = buildString {
+            append("ALL ${sheets.size} SHEET(S) • ${doc.pageCount} PAGE(S) • ")
+            append(if (plan.binding != null) plan.flipDirection.shortLabel + " (" + plan.binding.pjlValue + ")" else "DUPLEX=OFF")
+            if (customRotCount > 0) append(" • $customRotCount rotated 180°")
+        }
+
+        for (i in 0 until displayCount) {
+            val sheet = sheets[i]
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = flatBox(NEO_SURFACE, NEO_BORDER, 2)
+                setPadding(dp(10), dp(8), dp(10), dp(10))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { bottomMargin = dp(8) }
+            }
+
+            val backStr = sheet.backPageIndex?.let { " + BACK P${it + 1}" } ?: if (sheet.isDuplex) " + BLANK" else ""
+            val titleTxt = if (sheet.isDuplex) {
+                "SHEET ${sheet.sheetNumber} • FRONT P${sheet.frontPageIndex + 1}$backStr"
+            } else {
+                "SHEET ${sheet.sheetNumber} • PAGE ${sheet.frontPageIndex + 1} (SINGLE)"
+            }
+            card.addView(makeText(titleTxt, 10.5f, NEO_YELLOW, bold = true, mono = true))
+
+            val frontRot = settings.shouldRotatePage180(sheet.frontPageIndex, sheet.frontPageIndex, plan)
+            val backRot = sheet.backPageIndex?.let { settings.shouldRotatePage180(it, it, plan) } ?: false
+
+            val sv = FlipSheetView(this).apply {
+                customDesiredHeightDp = 158f
+                bind(
+                    frontLabel = if (sheet.isDuplex) "FRONT • P${sheet.frontPageIndex + 1}" else "PAGE ${sheet.frontPageIndex + 1}",
+                    backLabel = sheet.backPageIndex?.let { "BACK • P${it + 1}" } ?: "BLANK",
+                    frontThumb = thumbCache[sheet.frontPageIndex],
+                    backThumb = sheet.backPageIndex?.let { thumbCache[it] },
+                    hasBackPage = sheet.backPageIndex != null,
+                    isDuplexSheet = sheet.isDuplex,
+                    orientation = plan.orientation,
+                    flipDirection = plan.flipDirection,
+                    frontRotate180 = frontRot,
+                    backRotate180 = backRot,
+                    showBack = false,
+                )
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { topMargin = dp(4) }
+            }
+            customSheetViews.add(sv)
+            customSheetPairs.add(sheet)
+            card.addView(sv)
+
+            val controls = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { topMargin = dp(6) }
+            }
+            if (sheet.isDuplex) {
+                controls.addView(
+                    makeButton(
+                        if (plan.flipDirection == FlipDirection.VERTICAL) "⇅ FLIP" else "⇄ FLIP",
+                        NEO_SURFACE_ALT,
+                        NEO_CYAN,
+                        NEO_CYAN,
+                    ) { sv.toggleFlipAnimated() }.apply {
+                        layoutParams = weightBtnParams(rightMarginDp = 4)
+                        textSize = 10f
+                    }
+                )
+            }
+            val frontActive = settings.customRotatedPages180.contains(sheet.frontPageIndex)
+            controls.addView(
+                makeButton(
+                    if (frontActive) "↻ F 180° ON" else "↻ F 180°",
+                    if (frontActive) NEO_YELLOW else NEO_SURFACE_ALT,
+                    if (frontActive) NEO_BLACK else NEO_WHITE,
+                    if (frontActive) NEO_BLACK else NEO_BORDER,
+                ) {
+                    toggleCustomPage180(sheet.frontPageIndex)
+                }.apply {
+                    layoutParams = weightBtnParams(rightMarginDp = if (sheet.backPageIndex != null) 4 else 0)
+                    textSize = 10f
+                }
+            )
+            sheet.backPageIndex?.let { backIdx ->
+                val backActive = settings.customRotatedPages180.contains(backIdx)
+                controls.addView(
+                    makeButton(
+                        if (backActive) "↻ B 180° ON" else "↻ B 180°",
+                        if (backActive) NEO_YELLOW else NEO_SURFACE_ALT,
+                        if (backActive) NEO_BLACK else NEO_WHITE,
+                        if (backActive) NEO_BLACK else NEO_BORDER,
+                    ) {
+                        toggleCustomPage180(backIdx)
+                    }.apply {
+                        layoutParams = weightBtnParams(rightMarginDp = 0)
+                        textSize = 10f
+                    }
+                )
+            }
+            card.addView(controls)
+            customSheetsContainer.addView(card)
+        }
+
+        if (sheets.size > displayCount) {
+            customSheetsContainer.addView(
+                makeButton(
+                    "SHOW ALL ${sheets.size} SHEETS (+${sheets.size - displayCount} more)",
+                    NEO_SURFACE_ALT,
+                    NEO_YELLOW,
+                    NEO_YELLOW,
+                ) {
+                    showAllCustomSheets = true
+                    rebuildCustomSheetsList()
+                }.apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        dp(40),
+                    )
+                }
+            )
+        }
+    }
+
+    private fun toggleCustomPage180(pdfPageIndex: Int) {
+        val nextSet = settings.customRotatedPages180.toMutableSet()
+        if (!nextSet.add(pdfPageIndex)) nextSet.remove(pdfPageIndex)
+        settings = settings.copy(customRotatedPages180 = nextSet)
+        renderPreview()
+        rebuildCustomSheetsList()
     }
 
     private fun renderPrintFooter() {
@@ -781,16 +1157,66 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun maxPairCount(): Int {
-        val pages = document?.pageCount ?: 2
-        return if (settings.sideMode == PrintSideMode.DOUBLE_SIDED) {
-            ((pages + 1) / 2).coerceAtLeast(1)
-        } else {
-            pages.coerceAtLeast(1)
+    // ─────────────────────────── PREVIEW ANIMATION ───────────────────────────
+
+    private fun startPreviewAnimation() {
+        val sheets = currentSheetList()
+        if (sheets.isEmpty()) return
+        previewAnimJob?.cancel()
+        previewAnimJob = uiScope.launch {
+            val plan = currentPlan()
+            animateAllBtn.text = "■ STOP"
+            for (idx in sheets.indices) {
+                val sheet = sheets[idx]
+                previewSheetIndex = idx
+                val frontRot = settings.shouldRotatePage180(sheet.frontPageIndex, sheet.frontPageIndex, plan)
+                val backRot = sheet.backPageIndex?.let { settings.shouldRotatePage180(it, it, plan) } ?: false
+
+                val bindFn = {
+                    flipSheetPreview.bind(
+                        frontLabel = if (sheet.isDuplex) "FRONT • P${sheet.frontPageIndex + 1}" else "PAGE ${sheet.frontPageIndex + 1}",
+                        backLabel = sheet.backPageIndex?.let { "BACK • P${it + 1}" } ?: "BLANK",
+                        frontThumb = thumbCache[sheet.frontPageIndex],
+                        backThumb = sheet.backPageIndex?.let { thumbCache[it] },
+                        hasBackPage = sheet.backPageIndex != null,
+                        isDuplexSheet = sheet.isDuplex,
+                        orientation = plan.orientation,
+                        flipDirection = plan.flipDirection,
+                        frontRotate180 = frontRot,
+                        backRotate180 = backRot,
+                        showBack = false,
+                    )
+                    pairLabelView.text = "Sheet ${sheet.sheetNumber}/${sheets.size}"
+                }
+
+                if (idx == 0) {
+                    bindFn()
+                } else {
+                    flipSheetPreview.animateSheetOutAndSwap(bindFn)
+                    delay(560L)
+                }
+
+                delay(650L)
+                if (sheet.isDuplex) {
+                    flipSheetPreview.animateFlipTo(true)
+                    delay(950L)
+                } else {
+                    delay(350L)
+                }
+            }
+            previewAnimJob = null
+            animateAllBtn.text = "▶ ANIMATE ALL"
+            renderPreview()
         }
     }
 
-    // ─────────────────────────── ACTIONS & JOBS ───────────────────────────
+    private fun stopPreviewAnimation() {
+        previewAnimJob?.cancel()
+        previewAnimJob = null
+        if (::animateAllBtn.isInitialized) animateAllBtn.text = "▶ ANIMATE ALL"
+    }
+
+    // ─────────────────────────── FILE PICKING & THUMBNAILS ───────────────────────────
 
     private fun launchFilePicker() {
         val mimeTypes = arrayOf(
@@ -845,13 +1271,17 @@ class MainActivity : Activity() {
         if (resultCode != RESULT_OK) return
         val uri = data?.data ?: return
         when (requestCode) {
-            REQ_OPEN_DOCUMENT -> handleFileSelected(uri)
+            REQ_OPEN_DOCUMENT -> handleFileSelected(uri, sourceTag = null)
             REQ_EXPORT_PRN -> exportPrnToUri(uri)
         }
     }
 
-    private fun handleFileSelected(uri: Uri) {
+    private fun handleFileSelected(uri: Uri, sourceTag: String?) {
+        stopPreviewAnimation()
+        thumbJob?.cancel()
+        recycleThumbCache()
         isConverting = true
+        showAllCustomSheets = false
         bannerMessage = null
         renderAll()
         uiScope.launch {
@@ -860,14 +1290,18 @@ class MainActivity : Activity() {
                     uiScope.launch { fileInfoView.text = status }
                 }
                 document = doc
-                if (doc.kitkatRawPdfFallback) {
-                    settings = settings.copy(outputLanguage = OutputLanguage.RAW_PDF)
-                }
-                previewPairIndex = 0
+                settings = settings.copy(
+                    customRotatedPages180 = emptySet(),
+                    outputLanguage = if (doc.kitkatRawPdfFallback) OutputLanguage.RAW_PDF else settings.outputLanguage,
+                )
+                previewSheetIndex = 0
                 isConverting = false
-                bannerMessage = doc.conversionNotice
+                bannerMessage = listOfNotNull(
+                    sourceTag?.let { "$it file ready: ${doc.displayName}" },
+                    doc.conversionNotice,
+                ).joinToString(" • ").ifBlank { null }
                 bannerIsError = false
-                refreshPreviewThumbnails()
+                loadThumbnailsProgressively(doc)
                 renderAll()
             } catch (e: Exception) {
                 isConverting = false
@@ -876,34 +1310,190 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun refreshPreviewThumbnails() {
+    private fun loadThumbnailsProgressively(doc: LoadedDocument) {
         thumbJob?.cancel()
-        val doc = document ?: run {
-            recycleThumbs()
-            return
-        }
-        val isDuplex = settings.sideMode == PrintSideMode.DOUBLE_SIDED
-        val frontIdx = if (isDuplex) previewPairIndex * 2 else previewPairIndex
-        val backIdx = if (isDuplex && frontIdx + 1 < doc.pageCount) frontIdx + 1 else -1
-
+        val countToLoad = minOf(doc.pageCount, MAX_CUSTOM_THUMBS)
         thumbJob = uiScope.launch {
-            val (f, b) = withContext(Dispatchers.IO) {
-                val fb = PclRasterEncoder.renderPreviewThumbnail(doc.pdfFile, frontIdx, 240)
-                val bb = if (backIdx >= 0) PclRasterEncoder.renderPreviewThumbnail(doc.pdfFile, backIdx, 240) else null
-                fb to bb
+            for (i in 0 until countToLoad) {
+                val bmp = withContext(Dispatchers.IO) {
+                    PclRasterEncoder.renderPreviewThumbnail(doc.pdfFile, i, 200)
+                } ?: break
+                thumbCache[i] = bmp
+                if (i == previewSheetIndex * 2 || i == previewSheetIndex * 2 + 1 || i <= 1) {
+                    renderPreview()
+                }
+                if (settings.sideMode == PrintSideMode.CUSTOM) {
+                    updateCustomSheetThumb(i, bmp)
+                }
             }
-            recycleThumbs()
-            frontThumb = f
-            backThumb = b
-            renderPreview()
         }
     }
 
-    private fun recycleThumbs() {
-        frontThumb?.let { if (!it.isRecycled) it.recycle() }
-        backThumb?.let { if (!it.isRecycled) it.recycle() }
-        frontThumb = null
-        backThumb = null
+    private fun updateCustomSheetThumb(pdfPageIndex: Int, bmp: Bitmap) {
+        for (idx in customSheetPairs.indices) {
+            val sp = customSheetPairs[idx]
+            val view = customSheetViews.getOrNull(idx) ?: continue
+            if (sp.frontPageIndex == pdfPageIndex) {
+                view.frontThumb = bmp
+                view.invalidate()
+            } else if (sp.backPageIndex == pdfPageIndex) {
+                view.backThumb = bmp
+                view.invalidate()
+            }
+        }
+    }
+
+    private fun recycleThumbCache() {
+        for (bmp in thumbCache.values) {
+            if (!bmp.isRecycled) bmp.recycle()
+        }
+        thumbCache.clear()
+    }
+
+    // ─────────────────────────── PRINTING + LIVE VISUALIZER ───────────────────────────
+
+    private fun showLivePrintVisualizer(
+        doc: LoadedDocument,
+        pageIndices: List<Int>,
+        plan: ResolvedDuplexPlan,
+    ) {
+        livePrintDialog?.dismiss()
+        livePrintCurrentPlan = plan
+        livePrintJobPageIndices = pageIndices
+        livePrintTotalPages = pageIndices.size
+        livePrintTotalSheets = if (plan.binding != null) (pageIndices.size + 1) / 2 else pageIndices.size
+        livePrintLastSheetIdx = -1
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(NEO_BG)
+            setPadding(dp(14), dp(12), dp(14), dp(14))
+        }
+        root.addView(
+            makeText("LIVE PRINT MONITOR", 12f, NEO_YELLOW, bold = true, mono = true)
+        )
+        root.addView(
+            makeText(
+                "${doc.displayName} → ${latestPrinter.displayName}",
+                10.5f,
+                NEO_MUTED,
+                mono = true,
+            ).apply { setPadding(0, dp(2), 0, dp(6)) }
+        )
+
+        val sheetView = FlipSheetView(this).apply {
+            customDesiredHeightDp = 215f
+            interactiveSwipe = false
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+        }
+        livePrintSheetView = sheetView
+        root.addView(sheetView)
+
+        val phaseTxt = makeText("Preparing USB OTG stream...", 12f, NEO_WHITE, bold = true).apply {
+            gravity = Gravity.CENTER
+            setPadding(0, dp(8), 0, dp(2))
+        }
+        livePrintPhaseView = phaseTxt
+        root.addView(phaseTxt)
+
+        val metaTxt = makeText(
+            buildString {
+                append(plan.pjlDuplexLine)
+                plan.pjlBindingLine?.let { append(" • ").append(it) }
+                if (plan.binding != null) append(" • ").append(plan.flipDirection.shortLabel)
+            },
+            10f,
+            NEO_CYAN,
+            mono = true,
+        ).apply {
+            gravity = Gravity.CENTER
+            setPadding(0, 0, 0, dp(8))
+        }
+        livePrintMetaView = metaTxt
+        root.addView(metaTxt)
+
+        val pb = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            progress = 0
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(10),
+            ).apply { bottomMargin = dp(10) }
+        }
+        livePrintProgressBar = pb
+        root.addView(pb)
+
+        val actionBtn = makeButton("CANCEL PRINT", NEO_RED, NEO_WHITE, NEO_BLACK) {
+            if (activeJob != null) {
+                activeJob?.cancel()
+            } else {
+                livePrintDialog?.dismiss()
+            }
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(44),
+            )
+        }
+        livePrintActionBtn = actionBtn
+        root.addView(actionBtn)
+
+        livePrintDialog = AlertDialog.Builder(this)
+            .setView(root)
+            .setCancelable(false)
+            .show()
+    }
+
+    private fun updateLivePrintSheet(jobIdx: Int, pdfPageIdx: Int, isBackSide: Boolean, rotated180: Boolean) {
+        val sv = livePrintSheetView ?: return
+        val plan = livePrintCurrentPlan ?: return
+        val isDuplex = plan.binding != null
+        val sheetIdx = if (isDuplex) jobIdx / 2 else jobIdx
+        val sheetNum = sheetIdx + 1
+        val frontJobIdx = if (isDuplex) sheetIdx * 2 else jobIdx
+        val frontPdfIdx = livePrintJobPageIndices.getOrNull(frontJobIdx) ?: pdfPageIdx
+        val backPdfIdx = if (isDuplex) livePrintJobPageIndices.getOrNull(frontJobIdx + 1) else null
+
+        val frontRot = settings.shouldRotatePage180(frontPdfIdx, frontJobIdx, plan)
+        val backRot = if (backPdfIdx != null) settings.shouldRotatePage180(backPdfIdx, frontJobIdx + 1, plan) else false
+
+        val bindCurrentFront = {
+            sv.bind(
+                frontLabel = if (isDuplex) "FRONT • P${frontPdfIdx + 1}" else "PAGE ${frontPdfIdx + 1}",
+                backLabel = backPdfIdx?.let { "BACK • P${it + 1}" } ?: "BLANK",
+                frontThumb = thumbCache[frontPdfIdx],
+                backThumb = backPdfIdx?.let { thumbCache[it] },
+                hasBackPage = backPdfIdx != null,
+                isDuplexSheet = isDuplex,
+                orientation = plan.orientation,
+                flipDirection = plan.flipDirection,
+                frontRotate180 = frontRot,
+                backRotate180 = backRot,
+                showBack = false,
+            )
+        }
+
+        if (sheetIdx != livePrintLastSheetIdx) {
+            if (livePrintLastSheetIdx < 0) {
+                bindCurrentFront()
+            } else {
+                sv.animateSheetOutAndSwap(bindCurrentFront)
+            }
+            livePrintLastSheetIdx = sheetIdx
+            livePrintPhaseView?.text = if (isDuplex) {
+                "Sheet $sheetNum/$livePrintTotalSheets • Sending FRONT (Page ${pdfPageIdx + 1})..."
+            } else {
+                "Page ${jobIdx + 1}/$livePrintTotalPages • Sending to printer..."
+            }
+        } else if (isBackSide && isDuplex) {
+            sv.animateFlipTo(true)
+            livePrintPhaseView?.text =
+                "Sheet $sheetNum/$livePrintTotalSheets • Flipping ${plan.flipDirection.shortLabel} → BACK (Page ${pdfPageIdx + 1})" +
+                    if (rotated180) " • 180°" else ""
+        }
     }
 
     private fun startPrintJob() {
@@ -911,6 +1501,7 @@ class MainActivity : Activity() {
             showBanner("Select a PDF, Word, or PowerPoint file first.", isError = true)
             return
         }
+        stopPreviewAnimation()
         settings = settings.copy(pageRangeInput = pageRangeInput.text.toString().trim())
         val parsed = PageRangeParser.parse(settings.pageRangeInput, doc.pageCount)
         val pageIndices = parsed.getOrElse {
@@ -918,9 +1509,11 @@ class MainActivity : Activity() {
             return
         }
 
+        val plan = currentPlan()
         bannerMessage = null
         progress = PrintProgress(isPrinting = true, currentPage = 0, totalPages = pageIndices.size, statusMessage = "Opening USB OTG printer...")
         renderAll()
+        showLivePrintVisualizer(doc, pageIndices, plan)
 
         activeJob = uiScope.launch {
             try {
@@ -928,6 +1521,8 @@ class MainActivity : Activity() {
                     onBytesSent = { bytes ->
                         uiScope.launch {
                             progress = progress.copy(bytesSent = bytes)
+                            livePrintMetaView?.text = "${bytes / 1024L} KB sent • ${plan.pjlDuplexLine}" +
+                                (plan.pjlBindingLine?.let { " • $it" } ?: "")
                             renderPrintFooter()
                         }
                     },
@@ -938,20 +1533,41 @@ class MainActivity : Activity() {
                         settings = settings,
                         jobName = doc.displayName,
                         output = out,
+                        onPageEvent = { jobIdx, pdfIdx, isBack, rot180 ->
+                            uiScope.launch { updateLivePrintSheet(jobIdx, pdfIdx, isBack, rot180) }
+                        },
                     ) { cur, total, msg ->
                         uiScope.launch {
                             progress = progress.copy(currentPage = cur, totalPages = total, statusMessage = msg)
+                            livePrintProgressBar?.progress = ((cur.toFloat() / total.coerceAtLeast(1)) * 100f).toInt()
                             renderPrintFooter()
                         }
                     }
                 }
+                val kb = progress.bytesSent / 1024L
                 progress = progress.copy(isPrinting = false, currentPage = pageIndices.size, statusMessage = "Print job completed!")
-                showBanner("Sent ${pageIndices.size} page(s) cleanly (${progress.bytesSent / 1024L} KB).", isError = false)
+                livePrintPhaseView?.setTextColor(NEO_GREEN)
+                livePrintPhaseView?.text = "✓ SENT ${pageIndices.size} PAGE(S) ($kb KB) TO PRINTER!"
+                livePrintProgressBar?.progress = 100
+                livePrintActionBtn?.apply {
+                    text = "DONE"
+                    background = flatBox(NEO_GREEN, NEO_BLACK, 2)
+                    setTextColor(NEO_BLACK)
+                }
+                showBanner("Sent ${pageIndices.size} page(s) cleanly ($kb KB).", isError = false)
             } catch (_: CancellationException) {
                 progress = PrintProgress(statusMessage = "Job cancelled.")
+                livePrintDialog?.dismiss()
                 showBanner("Print job cancelled.", isError = false)
             } catch (e: Exception) {
                 progress = PrintProgress(statusMessage = "Failed.")
+                livePrintPhaseView?.setTextColor(NEO_RED)
+                livePrintPhaseView?.text = "FAILED: ${e.message ?: "Printing failed."}"
+                livePrintActionBtn?.apply {
+                    text = "CLOSE"
+                    background = flatBox(NEO_SURFACE_ALT, NEO_WHITE, 2)
+                    setTextColor(NEO_WHITE)
+                }
                 showBanner(e.message ?: "Printing failed.", isError = true)
             } finally {
                 activeJob = null
@@ -1185,7 +1801,7 @@ class MainActivity : Activity() {
         populate()
 
         diagnosticsDialog = AlertDialog.Builder(this)
-            .setTitle("USB Diagnostics (Standalone v2.0.0)")
+            .setTitle("USB Diagnostics (Standalone v2.1.0)")
             .setView(scroll)
             .setPositiveButton("Close", null)
             .setNeutralButton("Clear Log") { _, _ -> usbManager.clearLogs() }
@@ -1221,9 +1837,7 @@ class MainActivity : Activity() {
         }
 
         fun updatePreview() {
-            val w = document?.firstPageWidth ?: settings.paperSize.widthPts
-            val h = document?.firstPageHeight ?: settings.paperSize.heightPts
-            val plan = resolveDuplexPlan(settings.sideMode, settings.orientation, w, h, settings.evenPageFlip180)
+            val plan = currentPlan()
             pjlPreview.text = String(
                 PclRasterEncoder.buildPjlHeader(plan, settings.copies, settings.dpi, settings.outputLanguage),
                 Charsets.US_ASCII,

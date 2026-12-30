@@ -5,6 +5,12 @@ import java.io.File
 enum class PrintSideMode {
     SINGLE_SIDED,
     DOUBLE_SIDED,
+    CUSTOM,
+}
+
+enum class FlipDirection(val label: String, val shortLabel: String) {
+    HORIZONTAL("Horizontal (Book Flip)", "⇄ HORIZ"),
+    VERTICAL("Vertical (Calendar Flip)", "⇅ VERT"),
 }
 
 enum class PageOrientation {
@@ -49,6 +55,7 @@ enum class PaperSize(
 data class ResolvedDuplexPlan(
     val orientation: ResolvedOrientation,
     val binding: DuplexBinding?,
+    val flipDirection: FlipDirection = FlipDirection.HORIZONTAL,
     val evenPageRotate180: Boolean,
 ) {
     val pjlDuplexLine: String
@@ -59,9 +66,74 @@ data class ResolvedDuplexPlan(
 }
 
 /**
+ * Physical sheet representation for both Custom page list previews and live print-time animation.
+ * [frontPageIndex] and [backPageIndex] are 0-based indices into the selected document/range.
+ */
+data class SheetPreview(
+    val sheetNumber: Int,
+    val frontPageIndex: Int,
+    val backPageIndex: Int?,
+    val isDuplex: Boolean,
+)
+
+fun buildSheetList(totalPages: Int, duplex: Boolean): List<SheetPreview> {
+    if (totalPages <= 0) return emptyList()
+    if (!duplex) {
+        return (0 until totalPages).map { idx ->
+            SheetPreview(
+                sheetNumber = idx + 1,
+                frontPageIndex = idx,
+                backPageIndex = null,
+                isDuplex = false,
+            )
+        }
+    }
+    val sheets = ArrayList<SheetPreview>((totalPages + 1) / 2)
+    var i = 0
+    var num = 1
+    while (i < totalPages) {
+        val back = if (i + 1 < totalPages) i + 1 else null
+        sheets.add(
+            SheetPreview(
+                sheetNumber = num++,
+                frontPageIndex = i,
+                backPageIndex = back,
+                isDuplex = true,
+            )
+        )
+        i += 2
+    }
+    return sheets
+}
+
+/**
+ * Resolves exact Canon iR3225 / iR3235 PJL duplex binding from orientation + flip axis:
+ *  - Horizontal (Book Flip, left-to-right):
+ *      Portrait  -> LONGEDGE
+ *      Landscape -> SHORTEDGE
+ *  - Vertical (Calendar Flip, top-to-bottom):
+ *      Portrait  -> SHORTEDGE
+ *      Landscape -> LONGEDGE
+ */
+fun resolveDuplexBindingForFlip(
+    orientation: ResolvedOrientation,
+    flipDirection: FlipDirection,
+): DuplexBinding = when (flipDirection) {
+    FlipDirection.HORIZONTAL -> when (orientation) {
+        ResolvedOrientation.LANDSCAPE -> DuplexBinding.SHORT_EDGE
+        ResolvedOrientation.PORTRAIT -> DuplexBinding.LONG_EDGE
+    }
+    FlipDirection.VERTICAL -> when (orientation) {
+        ResolvedOrientation.LANDSCAPE -> DuplexBinding.LONG_EDGE
+        ResolvedOrientation.PORTRAIT -> DuplexBinding.SHORT_EDGE
+    }
+}
+
+/**
  * Strictly enforces the Canon iR3225 / iR3235 auto-binding rule:
- *  - Landscape (width > height, or Landscape selected) -> SHORTEDGE
- *  - Portrait (height >= width, or Portrait selected) -> LONGEDGE
+ *  - Landscape (width > height, or Landscape selected) -> SHORTEDGE (Horizontal Book Flip)
+ *  - Portrait (height >= width, or Portrait selected) -> LONGEDGE (Horizontal Book Flip)
+ *  - In CUSTOM mode, respects [customDuplex] and [customFlipDirection].
  */
 fun resolveDuplexPlan(
     sideMode: PrintSideMode,
@@ -69,6 +141,8 @@ fun resolveDuplexPlan(
     pageWidth: Int,
     pageHeight: Int,
     evenPageFlip180: Boolean,
+    customDuplex: Boolean = true,
+    customFlipDirection: FlipDirection = FlipDirection.HORIZONTAL,
 ): ResolvedDuplexPlan {
     val resolvedOrientation = when (requestedOrientation) {
         PageOrientation.PORTRAIT -> ResolvedOrientation.PORTRAIT
@@ -77,17 +151,18 @@ fun resolveDuplexPlan(
             if (pageWidth > pageHeight) ResolvedOrientation.LANDSCAPE
             else ResolvedOrientation.PORTRAIT
     }
-    val binding = when (sideMode) {
-        PrintSideMode.SINGLE_SIDED -> null
-        PrintSideMode.DOUBLE_SIDED -> when (resolvedOrientation) {
-            ResolvedOrientation.LANDSCAPE -> DuplexBinding.SHORT_EDGE
-            ResolvedOrientation.PORTRAIT -> DuplexBinding.LONG_EDGE
-        }
+    val effectiveDuplex = when (sideMode) {
+        PrintSideMode.SINGLE_SIDED -> false
+        PrintSideMode.DOUBLE_SIDED -> true
+        PrintSideMode.CUSTOM -> customDuplex
     }
+    val effectiveFlip = if (sideMode == PrintSideMode.CUSTOM) customFlipDirection else FlipDirection.HORIZONTAL
+    val binding = if (effectiveDuplex) resolveDuplexBindingForFlip(resolvedOrientation, effectiveFlip) else null
     return ResolvedDuplexPlan(
         orientation = resolvedOrientation,
         binding = binding,
-        evenPageRotate180 = sideMode == PrintSideMode.DOUBLE_SIDED && evenPageFlip180,
+        flipDirection = effectiveFlip,
+        evenPageRotate180 = effectiveDuplex && evenPageFlip180,
     )
 }
 
@@ -200,11 +275,30 @@ data class PrintJobSettings(
     val copies: Int = 1,
     val pageRangeInput: String = "",
     val evenPageFlip180: Boolean = false,
+    val customDuplex: Boolean = true,
+    val customFlipDirection: FlipDirection = FlipDirection.HORIZONTAL,
+    val customRotatedPages180: Set<Int> = emptySet(),
     val ditherMode: DitherMode = DitherMode.THRESHOLD,
     val outputLanguage: OutputLanguage = OutputLanguage.PCL5E,
     val paperSize: PaperSize = PaperSize.A4,
     val dpi: Int = 300,
-)
+) {
+    val isEffectiveDuplex: Boolean
+        get() = when (sideMode) {
+            PrintSideMode.SINGLE_SIDED -> false
+            PrintSideMode.DOUBLE_SIDED -> true
+            PrintSideMode.CUSTOM -> customDuplex
+        }
+
+    val effectiveFlipDirection: FlipDirection
+        get() = if (sideMode == PrintSideMode.CUSTOM) customFlipDirection else FlipDirection.HORIZONTAL
+
+    fun shouldRotatePage180(pdfPageIndex: Int, jobPageIndex: Int, plan: ResolvedDuplexPlan): Boolean {
+        val globalEvenFlip = plan.evenPageRotate180 && (jobPageIndex % 2 == 1)
+        val customFlip = sideMode == PrintSideMode.CUSTOM && customRotatedPages180.contains(pdfPageIndex)
+        return globalEvenFlip xor customFlip
+    }
+}
 
 data class PrintProgress(
     val isPrinting: Boolean = false,
